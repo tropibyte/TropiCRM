@@ -120,7 +120,13 @@ private:
     Object obj_;
 };
 
-/// Parses a complete JSON text. Throws ParseError.
+/// The deepest nesting of arrays and objects parse() accepts. The parser
+/// (and destroying or dumping the result) recurses once per level, so
+/// unbounded nesting in a request body would overflow the stack.
+constexpr size_t kMaxDepth = 256;
+
+/// Parses a complete JSON text. Throws ParseError, including for nesting
+/// deeper than kMaxDepth.
 Value parse(std::string_view text);
 
 /// Parses without throwing.

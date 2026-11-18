@@ -101,15 +101,27 @@ RequestParser::Result RequestParser::parse(std::string& buffer) {
                 if (!parse_head(std::string_view(buffer).substr(0, end))) return fail(400, "malformed request");
                 buffer.erase(0, end + 4);
 
+                // Framing must be unambiguous. When a proxy and this server
+                // could disagree about where a request ends (both headers,
+                // duplicates, or a length like "+5" that some parsers
+                // accept), a client can smuggle a second request past the
+                // proxy inside the first one's body.
+                const size_t cl_count = request_.headers.count("Content-Length");
+                const size_t te_count = request_.headers.count("Transfer-Encoding");
+                if (cl_count > 1 || te_count > 1 || (cl_count == 1 && te_count == 1)) {
+                    return fail(400, "conflicting Content-Length / Transfer-Encoding headers");
+                }
                 const std::string cl = request_.headers.get("Content-Length");
-                const std::string te = str::to_lower(request_.headers.get("Transfer-Encoding"));
-                if (!cl.empty()) {
+                const std::string te = str::to_lower(str::trim(request_.headers.get("Transfer-Encoding")));
+                if (cl_count == 1) {
+                    const bool digits = !cl.empty() && cl.size() <= 18 &&
+                                        cl.find_first_not_of("0123456789") == std::string::npos;
                     int64_t n = 0;
-                    if (!str::parse_int64(cl, &n) || n < 0) return fail(400, "invalid Content-Length");
+                    if (!digits || !str::parse_int64(cl, &n)) return fail(400, "invalid Content-Length");
                     if (static_cast<uint64_t>(n) > limits_.max_body_bytes) return fail(413, "request body too large");
                     content_length_ = static_cast<size_t>(n);
                     state_ = content_length_ == 0 ? State::Done : State::Body;
-                } else if (!te.empty()) {
+                } else if (te_count == 1) {
                     if (te != "chunked") return fail(501, "unsupported transfer encoding");
                     state_ = State::ChunkSize;
                 } else {
@@ -120,7 +132,8 @@ RequestParser::Result RequestParser::parse(std::string& buffer) {
             case State::Body: {
                 if (buffer.size() < content_length_) return Result::NeedMore;
                 request_.body = buffer.substr(0, content_length_);
-                buffer.clear();
+                // Keep anything after the body: it's the next pipelined request.
+                buffer.erase(0, content_length_);
                 state_ = State::Done;
                 break;
             }
@@ -134,7 +147,8 @@ RequestParser::Result RequestParser::parse(std::string& buffer) {
                 if (!parse_hex_size(std::string_view(buffer).substr(0, eol), &size)) {
                     return fail(400, "invalid chunk size");
                 }
-                if (size > limits_.max_body_bytes) return fail(413, "request body too large");
+                // The limit is on the whole body, not each chunk.
+                if (size > limits_.max_body_bytes - request_.body.size()) return fail(413, "request body too large");
                 buffer.erase(0, eol + 2);
                 chunk_remaining_ = size;
                 state_ = size == 0 ? State::ChunkTrailer : State::ChunkData;
@@ -150,7 +164,14 @@ RequestParser::Result RequestParser::parse(std::string& buffer) {
             }
             case State::ChunkTrailer: {
                 const size_t eol = buffer.find("\r\n");
-                if (eol == std::string::npos) return Result::NeedMore;
+                if (eol == std::string::npos) {
+                    if (trailer_bytes_ + buffer.size() > limits_.max_header_bytes) {
+                        return fail(431, "request trailer too large");
+                    }
+                    return Result::NeedMore;
+                }
+                trailer_bytes_ += eol + 2;
+                if (trailer_bytes_ > limits_.max_header_bytes) return fail(431, "request trailer too large");
                 buffer.erase(0, eol + 2);
                 if (eol == 0) state_ = State::Done;  // blank line ends the trailer
                 break;
@@ -167,6 +188,7 @@ Request RequestParser::take() {
     state_ = State::Headers;
     content_length_ = 0;
     chunk_remaining_ = 0;
+    trailer_bytes_ = 0;
     return out;
 }
 

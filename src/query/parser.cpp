@@ -204,6 +204,17 @@ public:
     }
 
 private:
+    /// Runs one recursive step (parenthesis, NOT or subquery), refusing to
+    /// go deeper than kMaxNesting.
+    template <typename Parse>
+    auto nested(Parse parse) {
+        if (depth_ >= kMaxNesting) syntax_error("query is nested too deeply", peek().pos);
+        ++depth_;
+        auto result = parse();
+        --depth_;
+        return result;
+    }
+
     const Token& peek(size_t ahead = 0) const {
         const size_t i = std::min(i_ + ahead, toks_.size() - 1);
         return toks_[i];
@@ -260,7 +271,7 @@ private:
             if (peek().type == Tok::LParen && is_keyword(peek(1), "SELECT")) {
                 next();
                 item.kind = SelectItem::Kind::Subquery;
-                item.subquery = std::make_shared<Query>(parse_query(true));
+                item.subquery = std::make_shared<Query>(nested([this] { return parse_query(true); }));
                 if (!accept(Tok::RParen)) syntax_error("expected ')' after subquery", peek().pos);
                 q->select.push_back(std::move(item));
                 continue;
@@ -336,11 +347,11 @@ private:
         if (accept_keyword("NOT")) {
             Condition node;
             node.kind = Condition::Kind::Not;
-            node.children.push_back(parse_not());
+            node.children.push_back(nested([this] { return parse_not(); }));
             return node;
         }
         if (accept(Tok::LParen)) {
-            Condition inner = parse_or();
+            Condition inner = nested([this] { return parse_or(); });
             if (!accept(Tok::RParen)) syntax_error("expected ')'", peek().pos);
             return inner;
         }
@@ -462,6 +473,7 @@ private:
 
     std::vector<Token> toks_;
     size_t i_ = 0;
+    size_t depth_ = 0;
 };
 
 }  // namespace

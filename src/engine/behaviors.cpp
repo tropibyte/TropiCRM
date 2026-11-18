@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tropibyte, Inc.
 
-#include <ctime>
+#include <algorithm>
+#include <cmath>
 
 #include "engine/records.hpp"
 #include "engine/record_service.hpp"
@@ -73,7 +74,8 @@ void case_record(const Org& org, Record* r, const Record* before) {
             const FieldValue& created = before ? before->get("CreatedDate") : FieldValue();
             const int64_t start =
                 created.kind() == ValueKind::DateTime ? created.as_datetime() : timeutil::now_ms();
-            r->set("SlaDueDate", FieldValue::datetime(add_business_hours(start, it->second, org.settings.hours)));
+            r->set("SlaDueDate",
+                   FieldValue::datetime(add_business_hours(start, it->second, org.settings.hours, org.tz())));
         }
     }
 }
@@ -131,17 +133,34 @@ void apply_standard_behavior(const Org& org, const meta::ObjectDef& obj, Record*
     }
 }
 
-int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh) {
-    std::time_t t = static_cast<std::time_t>(start_ms / 1000);
-    int remaining = hours * 60;
-    while (remaining > 0) {
-        const std::tm* local = std::localtime(&t);
-        const bool workday = (bh.workdays >> local->tm_wday) & 1u;
-        const int minute = local->tm_hour * 60 + local->tm_min;
-        if (workday && minute >= bh.start_minute && minute < bh.end_minute) --remaining;
-        t += 60;
+int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh, const timeutil::TimeZone& tz) {
+    // This used std::localtime, which returns a pointer to one buffer shared
+    // by the whole process (a data race between orgs creating Cases at the
+    // same time) and reads the *server's* time zone. It also stepped a
+    // minute at a time, so business hours with no time in them looped
+    // forever with the org locked.
+    const int64_t open = int64_t{bh.start_minute} * timeutil::kMsPerMinute;
+    const int64_t close = int64_t{bh.end_minute} * timeutil::kMsPerMinute;
+    if (hours <= 0 || open >= close || open < 0 || close > timeutil::kMsPerDay || (bh.workdays & 0x7Fu) == 0) {
+        return start_ms;
     }
-    return static_cast<int64_t>(t) * 1000;
+    int64_t remaining = int64_t{hours} * timeutil::kMsPerHour;
+    int64_t t = start_ms;
+    while (true) {
+        // One local day per iteration: use what's left of its business window.
+        const int64_t offset = int64_t{tz.offset_minutes_at(t)} * timeutil::kMsPerMinute;
+        const int64_t local = t + offset;
+        const int64_t day = local >= 0 ? local / timeutil::kMsPerDay : (local - timeutil::kMsPerDay + 1) / timeutil::kMsPerDay;
+        const int64_t into_day = local - day * timeutil::kMsPerDay;
+        const bool workday = (bh.workdays >> timeutil::day_of_week(day)) & 1u;
+        if (workday && into_day < close) {
+            const int64_t from = std::max(into_day, open);
+            const int64_t take = std::min(remaining, close - from);
+            remaining -= take;
+            if (remaining == 0) return day * timeutil::kMsPerDay + from + take - offset;
+        }
+        t = (day + 1) * timeutil::kMsPerDay - offset;  // next local midnight
+    }
 }
 
 double convert_currency(const OrgSettings& settings, double amount, const std::string& from, const std::string& to) {
@@ -152,8 +171,13 @@ double convert_currency(const OrgSettings& settings, double amount, const std::s
         return it == settings.currency_rates.end() ? 0.0 : it->second;
     };
     // Rates are units of the currency per one unit of the corporate currency.
-    const double in_corporate = amount / rate_of(from);
-    return in_corporate * rate_of(to);
+    // A currency without a rate isn't converted (dividing by its missing
+    // rate of 0 gave infinity, which then couldn't be stored).
+    const double from_rate = rate_of(from);
+    const double to_rate = rate_of(to);
+    if (from_rate <= 0 || to_rate <= 0) return amount;
+    const double converted = amount / from_rate * to_rate;
+    return std::isfinite(converted) ? converted : amount;
 }
 
 }  // namespace tcrm::engine

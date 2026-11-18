@@ -17,6 +17,7 @@
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 
@@ -76,7 +77,7 @@ FieldValue coerce_formula_result(const FieldDef& f, const FieldValue& v) {
         case FieldType::Number:
         case FieldType::Currency:
         case FieldType::Percent:
-            if (!v.is_numeric()) return FieldValue::null();
+            if (!v.is_numeric() || !std::isfinite(v.as_double())) return FieldValue::null();
             return FieldValue::number(std::round(v.as_double() * std::pow(10.0, f.scale)) / std::pow(10.0, f.scale));
         case FieldType::Checkbox: return v.kind() == ValueKind::Bool ? v : FieldValue::null();
         case FieldType::Date: return v.kind() == ValueKind::Date ? v : FieldValue::null();
@@ -99,6 +100,11 @@ bool reference_allowed(const FieldDef& f, const std::string& object) {
 }
 
 }  // namespace
+
+RecordHooks* RecordService::hooks() const {
+    if (OrgTransaction* txn = OrgTransaction::current()) return txn->hooks();
+    return hooks_;
+}
 
 const ObjectDef& RecordService::require_object(const Org& org, std::string_view name) {
     const ObjectDef* obj = org.schema.object(name);
@@ -125,12 +131,7 @@ void RecordService::apply_fields(const Org& org, const AccessChecker& access, co
             not_writable.push_back(f->name);
             continue;
         }
-        if (mode == Mode::Upsert) {
-            if (!f->is_createable() && f->name != "OwnerId") {
-                not_writable.push_back(f->name);
-                continue;
-            }
-        } else if (!access.field_editable(obj, *f)) {
+        if (!access.field_editable(obj, *f)) {
             not_writable.push_back(f->name);
             continue;
         }
@@ -299,10 +300,13 @@ void RecordService::run_assignment_rules(Org& org, const Principal& who, const O
     }
     std::stable_sort(rules.begin(), rules.end(),
                      [](const AssignmentRule* a, const AssignmentRule* b) { return a->sort_order < b->sort_order; });
-    static size_t s_round_robin = 0;
     for (const AssignmentRule* rule : rules) {
         if (!formula::truthy(evaluate_formula(rule->criteria, org, obj, *r, nullptr, who))) continue;
-        const std::string& user_id = rule->user_ids[s_round_robin++ % rule->user_ids.size()];
+        // Per org and rule, under the org's exclusive lock. (A function-level
+        // static was shared by every org: a data race across tenants, and
+        // each org's rotation was skewed by the others'.)
+        size_t& next = org.assignment_cursor[rule->id];
+        const std::string& user_id = rule->user_ids[next++ % rule->user_ids.size()];
         const auth::User* u = org.users.find(user_id);
         if (u != nullptr && u->active) {
             r->set("OwnerId", FieldValue::string(u->id));
@@ -399,7 +403,10 @@ void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDe
         log::warn("workflow", org.id(), ": re-evaluation depth exceeded on ", r.id);
         return;
     }
-    WorkflowDepthGuard{t_workflow_depth};
+    // A named guard: "WorkflowDepthGuard{t_workflow_depth};" made a temporary
+    // that was destroyed immediately, so depth never grew and a workflow
+    // that re-triggered itself recursed until the stack overflowed.
+    const WorkflowDepthGuard guard(t_workflow_depth);
 
     const bool created = before == nullptr;
     json::Value updates = json::Value::object();
@@ -447,7 +454,7 @@ void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDe
                     break;
                 }
                 case WorkflowAction::Type::Webhook: {
-                    if (hooks_ == nullptr) break;
+                    if (hooks() == nullptr) break;
                     json::Value payload = json::Value::object();
                     payload.set("event", created ? "created" : "updated");
                     payload.set("rule", rule.name);
@@ -455,15 +462,15 @@ void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDe
                     const Principal system = Principal::system_for(who.org);
                     AccessChecker sys(org, system);
                     payload.set("record", record_to_api_json(obj, r, sys));
-                    hooks_->webhook(org, action.webhook_id, payload);
+                    hooks()->webhook(org, action.webhook_id, payload);
                     break;
                 }
                 case WorkflowAction::Type::EmailAlert: {
-                    if (hooks_ == nullptr) break;
+                    if (hooks() == nullptr) break;
                     std::string to = r.owner_id();
                     if (action.recipient == "creator") to = r.text("CreatedById");
                     else if (action.recipient != "owner") to = action.recipient;
-                    hooks_->email(org, to, action.subject.empty() ? rule.name : action.subject,
+                    hooks()->email(org, to, action.subject.empty() ? rule.name : action.subject,
                                   obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
                     break;
                 }
@@ -500,11 +507,19 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
         if (matching_changed) check_duplicates(org, obj, draft);
     }
 
+    // New records need room under the org's data storage limit. (Updates
+    // and deletes stay possible, so an org over its limit can clean up.)
+    if (before == nullptr && org.settings.storage_mb > 0 &&
+        org.db.approximate_bytes() >= static_cast<uint64_t>(org.settings.storage_mb) * 1024 * 1024) {
+        throw errors::bad_request("STORAGE_LIMIT_EXCEEDED", "The organization has used all of its " +
+                                                                std::to_string(org.settings.storage_mb) +
+                                                                " MB of data storage");
+    }
     draft.version = before == nullptr ? 1 : before->version + 1;
     org.db.put(draft);
     if (before != nullptr) track_history(org, who, obj, *before, draft);
     update_rollups(org, obj, draft);
-    if (hooks_) hooks_->saved(org, obj, before, draft);
+    if (hooks()) hooks()->saved(org, obj, before, draft);
     if (options.run_workflows) run_workflows(org, who, obj, draft, before);
     const Record* stored = org.db.table(obj.name).get(draft.id);
     return stored ? *stored : draft;
@@ -512,6 +527,9 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
 
 Record RecordService::create_locked(Org& org, const Principal& who, const ObjectDef& obj, const json::Value& fields,
                                     const SaveOptions& options) {
+    // If this fails, undo whatever it did, so a caller that catches the
+    // error and carries on (say, with the next record) keeps a clean state.
+    SavepointGuard savepoint;
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Create);
     if (obj.name == "User") throw errors::bad_request("INVALID_TYPE", "Use the users API to create users");
@@ -528,7 +546,9 @@ Record RecordService::create_locked(Org& org, const Principal& who, const Object
         run_assignment_rules(org, who, obj, &draft);
     }
     apply_standard_behavior(org, obj, &draft, nullptr, fields);
-    return save(org, who, obj, std::move(draft), nullptr, options);
+    Record saved = save(org, who, obj, std::move(draft), nullptr, options);
+    savepoint.release();
+    return saved;
 }
 
 Record RecordService::create(const Principal& who, const std::string& object, const json::Value& fields,
@@ -538,9 +558,9 @@ Record RecordService::create(const Principal& who, const std::string& object, co
     const ObjectDef* obj = nullptr;
     bool owner_given = false;
     {
-        // Build and validate the draft under a shared lock so that expensive
-        // default-value formulas and reference checks don't block readers.
-        std::shared_lock<std::shared_mutex> lock(org.mutex());
+        // Build the draft under a shared lock so that expensive default-value
+        // formulas don't block readers.
+        engine::OrgReadLock lock(org);
         obj = &require_object(org, object);
         AccessChecker access(org, who);
         access.require_object(*obj, ObjectOp::Create);
@@ -551,20 +571,32 @@ Record RecordService::create(const Principal& who, const std::string& object, co
         apply_fields(org, access, *obj, fields, Mode::Create, &draft);
         owner_given = !draft.get("OwnerId").is_null();
         apply_defaults(org, who, *obj, &draft);
-        check_references(org, *obj, draft, nullptr);
-        assign_autonumbers(org, *obj, &draft);
     }
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // One transaction for the whole save -- the record, and everything its
+    // automation does -- so that a failure anywhere (a workflow action, a
+    // roll-up...) undoes all of it. Inside a request's transaction, a
+    // savepoint.
+    AtomicScope scope(org, hooks_);
     obj = &require_object(org, object);
+    // Under the exclusive lock: checked under the shared one, a referenced
+    // record could be deleted before this one was saved.
+    check_references(org, *obj, draft, nullptr);
+    // Auto-numbers advance the org's counters and write them to the log, so
+    // they need the exclusive lock (under the shared one above, concurrent
+    // creates raced on both).
+    assign_autonumbers(org, *obj, &draft);
     if (options.run_assignment_rules && !owner_given && (obj->name == "Lead" || obj->name == "Case")) {
         run_assignment_rules(org, who, *obj, &draft);
     }
     apply_standard_behavior(org, *obj, &draft, nullptr, fields);
-    return save(org, who, *obj, std::move(draft), nullptr, options);
+    Record saved = save(org, who, *obj, std::move(draft), nullptr, options);
+    scope.commit();
+    return saved;
 }
 
 Record RecordService::update_locked(Org& org, const Principal& who, const ObjectDef& obj, const std::string& id,
                                     const json::Value& fields, const SaveOptions& options) {
+    SavepointGuard savepoint;  // see create_locked
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Edit);
     std::string id18;
@@ -588,24 +620,40 @@ Record RecordService::update_locked(Org& org, const Principal& who, const Object
     }
     check_references(org, obj, draft, &before);
     apply_standard_behavior(org, obj, &draft, &before, fields);
-    return save(org, who, obj, std::move(draft), &before, options);
+    Record saved = save(org, who, obj, std::move(draft), &before, options);
+    savepoint.release();
+    return saved;
 }
 
 Record RecordService::update(const Principal& who, const std::string& object, const std::string& id,
                              const json::Value& fields, const SaveOptions& options) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
-    return update_locked(org, who, require_object(org, object), id, fields, options);
+    AtomicScope scope(org, hooks_);
+    Record saved = update_locked(org, who, require_object(org, object), id, fields, options);
+    scope.commit();
+    return saved;
 }
 
 RecordService::UpsertResult RecordService::upsert(const Principal& who, const std::string& object,
                                                   const std::string& external_field, const std::string& external_value,
                                                   const json::Value& fields, const SaveOptions& options) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
+    UpsertResult result = upsert_locked(org, who, object, external_field, external_value, fields, options);
+    scope.commit();
+    return result;
+}
+
+RecordService::UpsertResult RecordService::upsert_locked(Org& org, const Principal& who, const std::string& object,
+                                                         const std::string& external_field,
+                                                         const std::string& external_value, const json::Value& fields,
+                                                         const SaveOptions& options) {
     const ObjectDef& obj = require_object(org, object);
     const FieldDef* key = obj.field(external_field);
-    if (key == nullptr) throw errors::not_found("Provided external ID field does not exist or is not accessible: " + external_field);
+    // Matching on a field the caller can't read would reveal its values.
+    if (key == nullptr || !AccessChecker(org, who).field_readable(obj, *key)) {
+        throw errors::not_found("Provided external ID field does not exist or is not accessible: " + external_field);
+    }
     if (key->name == "Id") {
         UpsertResult r;
         r.record = update_locked(org, who, obj, external_value, fields, options);
@@ -636,22 +684,17 @@ RecordService::UpsertResult RecordService::upsert(const Principal& who, const st
         return result;
     }
 
-    AccessChecker access(org, who);
-    access.require_object(obj, ObjectOp::Edit);
-    const Record* existing = table.get(matches[0]);
-    if (!access.can_edit(obj, *existing)) throw errors::forbidden();
-    const Record before = *existing;
-    Record draft = before;
-    apply_fields(org, access, obj, fields, Mode::Upsert, &draft);
-    check_references(org, obj, draft, &before);
-    apply_standard_behavior(org, obj, &draft, &before, fields);
-    result.record = save(org, who, obj, std::move(draft), &before, options);
+    // An upsert that matches is an update and gets every update check:
+    // field-level security, approval locks, If-Match and the owner-transfer
+    // rule. (A separate path here used to skip all of them.)
+    result.record = update_locked(org, who, obj, matches[0], fields, options);
     return result;
 }
 
 // ---- delete / undelete --------------------------------------------------------
 
 void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDef& obj, const std::string& id) {
+    SavepointGuard savepoint;  // see create_locked
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Delete);
     std::string id18;
@@ -694,7 +737,7 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
         deleted.set(kDeleteBatch, FieldValue::string(batch));
         ++deleted.version;
         org.db.put(deleted);
-        if (hooks_) hooks_->deleted(org, *cur_obj, deleted);
+        if (hooks()) hooks()->deleted(org, *cur_obj, deleted);
 
         for (const meta::ChildRelationship& rel : cur_obj->children) {
             const ObjectDef* child_obj = org.schema.object(rel.child_object);
@@ -717,17 +760,19 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
             }
         }
     }
+    savepoint.release();
 }
 
 void RecordService::remove(const Principal& who, const std::string& object, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     remove_locked(org, who, require_object(org, object), id);
+    scope.commit();
 }
 
 Record RecordService::undelete(const Principal& who, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     std::string id18;
     if (!ids::normalize(id, &id18)) throw errors::bad_request("MALFORMED_ID", "Malformed id: " + id);
     const ObjectDef* obj = object_for_id(org, id18);
@@ -755,16 +800,17 @@ Record RecordService::undelete(const Principal& who, const std::string& id) {
             r.set(sysfield::kLastModifiedDate, FieldValue::datetime(timeutil::now_ms()));
             ++r.version;
             org.db.put(r);
-            if (hooks_) hooks_->undeleted(org, *o, r);
+            if (hooks()) hooks()->undeleted(org, *o, r);
             if (r.id == id18) restored = r;
         }
     }
+    scope.commit();
     return restored;
 }
 
 void RecordService::purge(const Principal& who, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     std::string id18;
     if (!ids::normalize(id, &id18)) throw errors::bad_request("MALFORMED_ID", "Malformed id: " + id);
     const ObjectDef* obj = object_for_id(org, id18);
@@ -775,24 +821,26 @@ void RecordService::purge(const Principal& who, const std::string& id) {
     AccessChecker access(org, who);
     if (!access.can_delete(*obj, *rec)) throw errors::forbidden();
     org.db.erase(obj->name, id18);
+    scope.commit();
 }
 
 size_t RecordService::purge_expired(Org& org, int64_t now_ms) {
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     const int64_t cutoff = now_ms - static_cast<int64_t>(org.settings.recycle_bin_days) * timeutil::kMsPerDay;
     size_t purged = 0;
     for (const std::string& name : org.db.table_names()) {
-        auto& rows = org.db.table(name).mutable_rows();
-        for (auto it = rows.begin(); it != rows.end(); ++it) {
-            const Record& r = it->second;
+        // Collect first: Database::erase() removes from the map being
+        // iterated, which invalidated the loop's iterator.
+        std::vector<std::string> expired;
+        for (const auto& [id, r] : org.db.table(name).rows()) {
             if (!r.is_deleted()) continue;
             const FieldValue& when = r.get(sysfield::kLastModifiedDate);
-            if (when.kind() == ValueKind::DateTime && when.as_datetime() < cutoff) {
-                org.db.erase(name, it->first);
-                ++purged;
-            }
+            if (when.kind() == ValueKind::DateTime && when.as_datetime() < cutoff) expired.push_back(id);
         }
+        for (const std::string& id : expired) org.db.erase(name, id);
+        purged += expired.size();
     }
+    scope.commit();
     if (purged > 0) log::info("recyclebin", org.id(), ": purged ", purged, " records");
     return purged;
 }
@@ -801,7 +849,7 @@ size_t RecordService::purge_expired(Org& org, int64_t now_ms) {
 
 Record RecordService::get(const Principal& who, const std::string& object, const std::string& id) {
     Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     const ObjectDef& obj = require_object(org, object);
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Read);
@@ -819,12 +867,19 @@ std::vector<HistoryEntry> RecordService::history(const Principal& who, const std
                                                  const std::string& id) {
     const Record r = get(who, object, id);
     Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     std::vector<HistoryEntry> out;
     const storage::Table* t = org.db.find_table(kHistoryTable);
     if (t == nullptr) return out;
+    const ObjectDef& obj = require_object(org, r.object);
+    AccessChecker access(org, who);
     for (const auto& [hid, h] : t->rows()) {
         if (h.text("ParentId") != r.id) continue;
+        // History shows old and new values, so it's subject to the same
+        // field-level security as the field itself. Entries for fields that
+        // no longer exist can't be checked and are left out.
+        const FieldDef* field = obj.field(h.text("Field"));
+        if (field == nullptr || !access.field_readable(obj, *field)) continue;
         HistoryEntry e;
         e.id = hid;
         e.record_id = r.id;

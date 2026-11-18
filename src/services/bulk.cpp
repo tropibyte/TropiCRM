@@ -12,6 +12,7 @@
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::services {
 namespace {
@@ -94,7 +95,7 @@ std::string BulkService::create(const engine::Principal& who, const std::string&
     }
     std::string canonical;
     {
-        std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+        engine::OrgReadLock lock(*who.org);
         const meta::ObjectDef* obj = who.org->schema.object(object);
         if (obj == nullptr || obj->name == "User") throw errors::invalid_field("object", "Unsupported object " + object);
         canonical = obj->name;
@@ -105,8 +106,20 @@ std::string BulkService::create(const engine::Principal& who, const std::string&
             }
         }
     }
-    auto job = std::make_unique<BulkJob>();
+    auto job = std::make_shared<BulkJob>();
     std::lock_guard<std::mutex> lock(mu_);
+    // Unfinished jobs hold their uploads (up to kMaxJobBytes each) in memory.
+    size_t active = 0;
+    for (const auto& [id, j] : jobs_) {
+        const JobState s = j->state;
+        if (j->org_id == who.org->id() &&
+            (s == JobState::Open || s == JobState::UploadComplete || s == JobState::InProgress)) {
+            ++active;
+        }
+    }
+    if (active >= kMaxActiveJobsPerOrg) {
+        throw errors::bad_request("LIMIT_EXCEEDED", "Too many unfinished bulk jobs; close or abort some first");
+    }
     job->id = "750" + who.org->pod() + ids::encode_base62(next_id_++, 10);
     job->id += ids::suffix_for(job->id);
     job->org_id = who.org->id();
@@ -159,6 +172,9 @@ json::Value BulkService::set_state(const engine::Principal& who, const std::stri
                 throw errors::bad_request("INVALIDJOBSTATE", "Job has already finished");
             }
             job->state = JobState::Aborted;
+            // Only an Open job's data is ours to free here; a queued or
+            // running job's data belongs to the worker until it's done.
+            if (cur == JobState::Open) std::string().swap(job->data);
         }
     }
     cv_.notify_one();
@@ -203,15 +219,51 @@ void BulkService::remove(const engine::Principal& who, const std::string& job_id
     std::lock_guard<std::mutex> lock(mu_);
     BulkJob* job = find_owned(who, job_id);
     const JobState s = job->state;
-    if (s == JobState::Open || s == JobState::UploadComplete) {
+    if (s == JobState::Open || s == JobState::UploadComplete || s == JobState::InProgress) {
         throw errors::bad_request("INVALIDJOBSTATE", "Abort the job before deleting it");
     }
     jobs_.erase(job_id);
 }
 
+size_t BulkService::prune(int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t removed = 0;
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        BulkJob& job = *it->second;
+        const JobState s = job.state;
+        if (s == JobState::Open && now_ms - job.created_at > kMaxOpenMs) {
+            job.state = JobState::Aborted;
+            job.completed_at = now_ms;
+            job.error = "Aborted: left open for more than a day";
+            std::string().swap(job.data);
+        }
+        const bool finished = s == JobState::JobComplete || s == JobState::Failed || job.state == JobState::Aborted;
+        const int64_t ended = job.completed_at != 0 ? job.completed_at : job.created_at;
+        if (finished && s != JobState::InProgress && now_ms - ended > kKeepFinishedMs) {
+            it = jobs_.erase(it);  // a worker still finishing an aborted job keeps its shared_ptr
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+size_t BulkService::job_count() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return jobs_.size();
+}
+
+void BulkService::finish(BulkJob& job, JobState outcome, const std::string& error) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!error.empty()) job.error = error;
+    job.completed_at = timeutil::now_ms();
+    if (job.state != JobState::Aborted) job.state = outcome;
+}
+
 void BulkService::run() {
     while (true) {
-        BulkJob* job = nullptr;
+        std::shared_ptr<BulkJob> job;
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
@@ -219,47 +271,77 @@ void BulkService::run() {
             const std::string id = queue_.front();
             queue_.pop_front();
             auto it = jobs_.find(id);
-            if (it == jobs_.end() || it->second->state != JobState::UploadComplete) continue;
-            job = it->second.get();
+            if (it == jobs_.end()) continue;
+            if (it->second->state != JobState::UploadComplete) {  // aborted while queued
+                std::string().swap(it->second->data);
+                continue;
+            }
+            job = it->second;
             job->state = JobState::InProgress;
         }
         try {
-            process(job);
+            process(*job);
         } catch (const std::exception& e) {
-            job->error = e.what();
-            job->state = JobState::Failed;
+            finish(*job, JobState::Failed, e.what());
         }
+        // The upload isn't needed once processed (the results keep each
+        // row), and can be up to kMaxJobBytes. Nothing else reads a job's
+        // data after it leaves the Open state.
+        std::string().swap(job->data);
     }
 }
 
-void BulkService::process(BulkJob* job) {
-    csv::Reader reader(job->data);
+// Runs on a worker thread. Request threads read the job's results through
+// info(), list() and results_csv() under mu_, so every write to them below
+// happens under mu_ as well. mu_ is never held while calling into the
+// record service, which takes the org lock.
+void BulkService::process(BulkJob& job) {
+    csv::Reader reader(job.data);
     std::vector<std::string> header;
     if (!reader.next(&header)) {
-        job->error = reader.error().empty() ? "The job has no data" : reader.error();
-        job->state = JobState::Failed;
+        finish(job, JobState::Failed, reader.error().empty() ? "The job has no data" : reader.error());
         return;
     }
-    // Map columns to fields.
-    std::vector<const meta::FieldDef*> fields;
+    // Map columns to field names. Names, not FieldDef pointers: the org
+    // lock is released between rows, and a schema change meanwhile (adding a
+    // field can reallocate the object's field list) would leave pointers
+    // dangling. Each row looks its fields up again under the lock.
+    std::vector<std::string> field_names;
+    std::string mapping_error;
     {
-        std::shared_lock<std::shared_mutex> lock(job->owner.org->mutex());
-        const meta::ObjectDef* obj = job->owner.org->schema.object(job->object);
+        engine::OrgReadLock lock(*job.owner.org);
+        const meta::ObjectDef* obj = job.owner.org->schema.object(job.object);
+        if (obj == nullptr) mapping_error = "Object " + job.object + " no longer exists";
         for (const std::string& h : header) {
+            if (obj == nullptr) break;
             const meta::FieldDef* f = obj->field(str::trim(h));
             if (f == nullptr) {
-                job->error = "Field name not found: " + h;
-                job->state = JobState::Failed;
-                return;
+                mapping_error = "Field name not found: " + h;
+                break;
             }
-            fields.push_back(f);
+            field_names.push_back(f->name);
         }
     }
-    job->headers = header;
+    if (!mapping_error.empty()) {
+        finish(job, JobState::Failed, mapping_error);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        job.headers = header;
+    }
 
     std::vector<std::string> row;
+    bool interrupted = false;
     while (reader.next(&row)) {
-        if (job->state == JobState::Aborted) break;
+        if (job.state == JobState::Aborted) break;
+        {
+            // Shutting down: stop between rows instead of making stop() wait
+            // for the rest of the job.
+            std::lock_guard<std::mutex> lock(mu_);
+            interrupted = stopping_;
+        }
+        if (interrupted) break;
         if (row.size() == 1 && row[0].empty()) continue;
         std::string id;
         bool created = false;
@@ -270,54 +352,74 @@ void BulkService::process(BulkJob* job) {
             }
             json::Value values = json::Value::object();
             std::string ext_value;
-            for (size_t i = 0; i < row.size(); ++i) {
-                const meta::FieldDef* f = fields[i];
-                if (f->name == "Id") {
-                    id = row[i];
-                    continue;
-                }
-                if (job->operation == "upsert" && str::iequals(f->name, job->external_id_field)) {
-                    ext_value = row[i];
-                    continue;
-                }
-                const FieldValue v = meta::value_from_text(*f, row[i]);
-                switch (v.kind()) {
-                    case ValueKind::Null: values.set(f->name, json::Value()); break;
-                    case ValueKind::Bool: values.set(f->name, v.as_bool()); break;
-                    case ValueKind::Int:
-                    case ValueKind::Double: values.set(f->name, v.as_double()); break;
-                    default: values.set(f->name, v.to_text()); break;
+            {
+                engine::OrgReadLock lock(*job.owner.org);
+                const meta::ObjectDef* obj = job.owner.org->schema.object(job.object);
+                if (obj == nullptr) throw errors::bad_request("INVALID_TYPE", "Object " + job.object + " no longer exists");
+                for (size_t i = 0; i < row.size(); ++i) {
+                    const meta::FieldDef* f = obj->field(field_names[i]);
+                    if (f == nullptr) {
+                        throw errors::bad_request("INVALID_FIELD", "Field " + field_names[i] + " no longer exists");
+                    }
+                    if (f->name == "Id") {
+                        id = row[i];
+                        continue;
+                    }
+                    if (job.operation == "upsert" && str::iequals(f->name, job.external_id_field)) {
+                        ext_value = row[i];
+                        continue;
+                    }
+                    const FieldValue v = meta::value_from_text(*f, row[i]);
+                    switch (v.kind()) {
+                        case ValueKind::Null: values.set(f->name, json::Value()); break;
+                        case ValueKind::Bool: values.set(f->name, v.as_bool()); break;
+                        case ValueKind::Int:
+                        case ValueKind::Double: values.set(f->name, v.as_double()); break;
+                        default: values.set(f->name, v.to_text()); break;
+                    }
                 }
             }
-            if (job->operation == "insert") {
-                id = records_.create(job->owner, job->object, values).id;
+            if (job.operation == "insert") {
+                id = records_.create(job.owner, job.object, values).id;
                 created = true;
-            } else if (job->operation == "update") {
+            } else if (job.operation == "update") {
                 if (id.empty()) throw errors::bad_request("MISSING_ARGUMENT", "Id not specified in an update call");
-                records_.update(job->owner, job->object, id, values);
-            } else if (job->operation == "upsert") {
-                auto r = records_.upsert(job->owner, job->object, job->external_id_field, ext_value, values);
+                records_.update(job.owner, job.object, id, values);
+            } else if (job.operation == "upsert") {
+                auto r = records_.upsert(job.owner, job.object, job.external_id_field, ext_value, values);
                 id = r.record.id;
                 created = r.created;
             } else {
                 if (id.empty()) throw errors::bad_request("MISSING_ARGUMENT", "Id not specified in a delete call");
-                records_.remove(job->owner, job->object, id);
+                records_.remove(job.owner, job.object, id);
             }
             std::vector<std::string> out{id, created ? "true" : "false"};
             out.insert(out.end(), row.begin(), row.end());
-            job->success_rows.push_back(std::move(out));
+            std::lock_guard<std::mutex> lock(mu_);
+            job.success_rows.push_back(std::move(out));
+            ++job.processed;
         } catch (const ApiError& e) {
-            ++job->failed;
             std::vector<std::string> out{id, e.code() + ":" + e.what()};
             out.insert(out.end(), row.begin(), row.end());
-            job->failed_rows.push_back(std::move(out));
+            std::lock_guard<std::mutex> lock(mu_);
+            job.failed_rows.push_back(std::move(out));
+            ++job.failed;
+            ++job.processed;
         }
-        ++job->processed;
     }
-    if (!reader.error().empty()) job->error = reader.error();
-    job->completed_at = timeutil::now_ms();
-    if (job->state != JobState::Aborted) job->state = JobState::JobComplete;
-    log::info("bulk", job->org_id, ": job ", job->id, " processed ", job->processed, " rows, ", job->failed, " failed");
+    if (interrupted) {
+        finish(job, JobState::Failed, "The server shut down before the job finished");
+    } else {
+        finish(job, JobState::JobComplete, reader.error());
+    }
+    int64_t processed = 0;
+    int64_t failed = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        processed = job.processed;
+        failed = job.failed;
+    }
+    log::info("bulk", job.org_id, ": job ", job.id, " processed ", processed, " rows, ", failed, " failed");
 }
 
 }  // namespace tcrm::services

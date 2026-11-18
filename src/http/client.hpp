@@ -17,7 +17,14 @@ struct ClientResponse {
 };
 
 struct ClientOptions {
+    /// For the whole exchange, not each read: a server trickling bytes
+    /// can't hold the caller longer than this.
     int timeout_ms = 5000;
+    /// Stop reading (and return what arrived) after this many bytes.
+    size_t max_response_bytes = 1024 * 1024;
+    /// Refuse to connect to private, loopback, link-local and other
+    /// non-public addresses (see net::ip_literal_is_public).
+    bool public_addresses_only = false;
 };
 
 /// Sends one request over a fresh connection and reads the whole response.

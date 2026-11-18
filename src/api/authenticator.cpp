@@ -3,8 +3,7 @@
 
 #include "api/authenticator.hpp"
 
-#include <ctime>
-#include <random>
+#include <optional>
 #include <shared_mutex>
 
 #include "model/errors.hpp"
@@ -12,6 +11,7 @@
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -20,12 +20,15 @@ ApiError invalid_grant(const std::string& message) {
     return ApiError(400, "invalid_grant", message);
 }
 
-/// Short, typeable codes for password-reset emails.
+/// Short, typeable codes for password-reset emails: 10 characters from a
+/// 32-letter alphabet (50 bits) drawn from the OS random source. Anything
+/// predictable here (such as a PRNG seeded with the time) lets an attacker
+/// take over any account by requesting a reset and computing the code.
 std::string reset_code() {
     static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    std::mt19937 rng(static_cast<uint32_t>(std::time(nullptr)));
+    static_assert(sizeof kAlphabet - 1 == 32, "256 must be a multiple of the alphabet size to avoid bias");
     std::string code;
-    for (int i = 0; i < 10; ++i) code += kAlphabet[rng() % (sizeof kAlphabet - 1)];
+    for (unsigned char b : crypto::random_bytes(10)) code += kAlphabet[b % 32];
     return code;
 }
 
@@ -73,10 +76,13 @@ LoginResult Authenticator::issue(const std::shared_ptr<engine::Org>& org, const 
 LoginResult Authenticator::password_login(const std::string& username, const std::string& password,
                                           const std::string& client_ip) {
     const int64_t now = timeutil::now_ms();
+    // Usernames match case-insensitively, so failures must be counted the
+    // same way; otherwise "Admin@x", "ADMIN@x", ... each get fresh attempts.
+    const std::string key = str::to_lower(username);
     {
         std::lock_guard<std::mutex> lock(mu_);
-        Failures& f = failures_[username];
-        if (f.locked_until > now) {
+        auto it = failures_.find(key);
+        if (it != failures_.end() && it->second.locked_until > now) {
             throw invalid_grant("authentication failure: account locked, try again later");
         }
     }
@@ -85,29 +91,45 @@ LoginResult Authenticator::password_login(const std::string& username, const std
     std::string reason = "authentication failure";
     LoginResult result;
     if (org != nullptr) {
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
-        auth::User* user = org->users.find_by_username(username);
-        if (user != nullptr && user->active && org->active() && auth::check_password(*user, password)) {
-            const security::Profile* prof = org->profiles.find(user->profile_id);
-            if (prof == nullptr || !prof->api_enabled) {
-                reason = "API access is disabled for this user";
+        // PBKDF2 is deliberately slow (tens of ms), so it runs with no lock
+        // held: under the org's exclusive lock every login attempt -- an
+        // attacker's included -- stalled all of the org's requests.
+        std::optional<auth::User> stored;
+        {
+            engine::OrgReadLock lock(*org);
+            if (const auth::User* user = org->users.find_by_username(username)) stored = *user;
+        }
+        if (stored && org->active() && auth::check_password(*stored, password)) {
+            engine::OrgWriteLock lock(*org);
+            auth::User* user = org->users.find(stored->id);
+            // Recheck: the password or the user may have changed meanwhile.
+            if (user == nullptr || user->password_hash != stored->password_hash) {
+                // Treat as a failed attempt.
+            } else if (!user->active) {
+                // Only after a correct password, so this doesn't reveal which
+                // accounts exist.
+                reason = "authentication failure: user is inactive";
             } else {
-                user->last_login_at = now;
-                org->save_users();
-                result = issue(org, *user);
-                ok = true;
+                const security::Profile* prof = org->profiles.find(user->profile_id);
+                if (prof == nullptr || !prof->api_enabled) {
+                    reason = "API access is disabled for this user";
+                } else {
+                    user->last_login_at = now;
+                    org->save_users();
+                    result = issue(org, *user);
+                    ok = true;
+                }
             }
-        } else if (user != nullptr && !user->active) {
-            reason = "authentication failure: user is inactive";
         }
     }
     std::lock_guard<std::mutex> lock(mu_);
     if (ok) {
-        failures_.erase(username);
+        failures_.erase(key);
         log::info("auth", "login ", username, " from ", client_ip);
         return result;
     }
-    Failures& f = failures_[username];
+    Failures& f = failures_[key];
+    f.last_failure = now;
     if (++f.count >= settings_.max_failed_logins) {
         f.locked_until = now + settings_.lockout_minutes * timeutil::kMsPerMinute;
         f.count = 0;
@@ -121,7 +143,7 @@ LoginResult Authenticator::refresh(const std::string& refresh_token) {
     if (!tokens_.redeem_refresh(refresh_token, &entry)) throw invalid_grant("expired access/refresh token");
     std::shared_ptr<engine::Org> org = registry_.find(entry.org_id);
     if (org == nullptr || !org->active()) throw invalid_grant("expired access/refresh token");
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    engine::OrgReadLock lock(*org);
     const auth::User* user = org->users.find(entry.user_id);
     if (user == nullptr || !user->active) throw invalid_grant("inactive user");
     auth::TokenClaims claims;
@@ -141,7 +163,7 @@ void Authenticator::revoke(const std::string& token) {
     auth::TokenClaims claims;
     std::string reason;
     if (tokens_.verify(token, &claims, &reason)) {
-        tokens_.revoke(claims.token_id);
+        tokens_.revoke(claims.token_id, claims.expires_at);
         return;
     }
     auth::TokenService::RefreshEntry entry;
@@ -154,9 +176,12 @@ engine::Principal Authenticator::from_token(const std::string& token) const {
     if (!tokens_.verify(token, &claims, &reason)) throw errors::unauthorized("Session expired or invalid");
     std::shared_ptr<engine::Org> org = registry_.find(claims.org_id);
     if (org == nullptr || !org->active()) throw errors::unauthorized();
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    engine::OrgReadLock lock(*org);
     const auth::User* user = org->users.find(claims.user_id);
     if (user == nullptr || !user->active) throw errors::unauthorized();
+    // Sessions from before the password last changed end with that change
+    // (a reset after a compromise should lock the attacker out at once).
+    if (claims.issued_at < user->password_changed_at) throw errors::unauthorized("Session expired or invalid");
     engine::Principal p = principal_for(org, *user);
     p.token_id = claims.token_id;
     return p;
@@ -167,20 +192,37 @@ engine::Principal Authenticator::from_api_key(const std::string& key) const {
     const std::vector<std::string> parts = str::split(key, '_');
     if (parts.size() != 3 || parts[0] != "tck") throw errors::unauthorized("Malformed API key");
     const std::string hash = crypto::to_hex(crypto::sha256(key));
+    // Search with shared locks (this used to take every org's exclusive
+    // lock in turn, on every API-key request). A prefix is short, so two keys
+    // can share one: a prefix match with the wrong hash is skipped, not
+    // treated as a failed login.
     for (const auto& org : registry_.all()) {
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
-        for (auth::User& u : org->users.all()) {
-            for (auth::ApiKey& k : u.api_keys) {
-                if (k.prefix != parts[1]) continue;
-                if (!crypto::constant_time_equals(k.hash, hash) || !u.active || !org->active()) {
-                    throw errors::unauthorized("Invalid API key");
+        std::string user_id;
+        std::string key_id;
+        engine::Principal p;
+        {
+            engine::OrgReadLock lock(*org);
+            for (const auth::User& u : org->users.all()) {
+                for (const auth::ApiKey& k : u.api_keys) {
+                    if (k.prefix != parts[1] || !crypto::constant_time_equals(k.hash, hash)) continue;
+                    if (!u.active || !org->active()) throw errors::unauthorized("Invalid API key");
+                    user_id = u.id;
+                    key_id = k.id;
+                    p = principal_for(org, u);
                 }
-                k.last_used_at = timeutil::now_ms();
-                engine::Principal p = principal_for(org, u);
-                p.via_api_key = true;
-                return p;
             }
         }
+        if (user_id.empty()) continue;
+        {
+            engine::OrgWriteLock lock(*org);  // briefly, to record the use
+            if (auth::User* u = org->users.find(user_id)) {
+                for (auth::ApiKey& k : u->api_keys) {
+                    if (k.id == key_id) k.last_used_at = timeutil::now_ms();
+                }
+            }
+        }
+        p.via_api_key = true;
+        return p;
     }
     throw errors::unauthorized("Invalid API key");
 }
@@ -214,7 +256,7 @@ void Authenticator::forgot_password(const std::string& username) {
     std::string to_address, user_id, org_id;
     const std::string code = reset_code();
     {
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
+        engine::OrgWriteLock lock(*org);
         auth::User* user = org->users.find_by_username(username);
         if (user == nullptr || !user->active) return;
         user->reset_token_hash = crypto::to_hex(crypto::sha256(code));
@@ -224,16 +266,21 @@ void Authenticator::forgot_password(const std::string& username) {
         user_id = user->id;
         org_id = org->id();
     }
-    outbox_.send(org_id, user_id, to_address, "Reset your TropiCRM password",
-                 "Use this code to reset your password: " + code + " (it expires in " +
-                     std::to_string(settings_.reset_ttl_minutes) + " minutes)");
+    // Inside a transaction (a user created in an allOrNone composite), the
+    // email goes only if the user really is created.
+    engine::after_commit([this, org_id, user_id, to_address, code] {
+        outbox_.send(org_id, user_id, to_address, "Reset your TropiCRM password",
+                     "Use this code to reset your password: " + code + " (it expires in " +
+                         std::to_string(settings_.reset_ttl_minutes) + " minutes)",
+                     /*confidential=*/true);
+    });
 }
 
 void Authenticator::reset_password(const std::string& username, const std::string& token,
                                    const std::string& new_password) {
     std::shared_ptr<engine::Org> org = registry_.find_by_username(username);
     if (org == nullptr) throw errors::bad_request("INVALID_TOKEN", "The reset code is invalid or has expired");
-    std::unique_lock<std::shared_mutex> lock(org->mutex());
+    engine::OrgWriteLock lock(*org);
     auth::User* user = org->users.find_by_username(username);
     if (user == nullptr || user->reset_token_hash.empty() || user->reset_expires_at < timeutil::now_ms() ||
         !crypto::constant_time_equals(crypto::to_hex(crypto::sha256(token)), user->reset_token_hash)) {
@@ -246,6 +293,31 @@ void Authenticator::reset_password(const std::string& username, const std::strin
     user->reset_expires_at = 0;
     org->save_users();
     tokens_.revoke_refresh_for_user(user->id);
+}
+
+size_t Authenticator::prune(int64_t now_ms) {
+    const int64_t window = int64_t{settings_.lockout_minutes} * timeutil::kMsPerMinute;
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t dropped = 0;
+    for (auto it = failures_.begin(); it != failures_.end();) {
+        if (it->second.locked_until <= now_ms && now_ms - it->second.last_failure > window) {
+            it = failures_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
+}
+
+size_t Authenticator::tracked_usernames() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return failures_.size();
+}
+
+void Authenticator::clear_lockout(const std::string& username) {
+    std::lock_guard<std::mutex> lock(mu_);
+    failures_.erase(str::to_lower(username));
 }
 
 std::string Authenticator::create_api_key(engine::Org& org, auth::User* user, const std::string& label) {

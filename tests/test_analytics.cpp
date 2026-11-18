@@ -26,8 +26,66 @@ TEST(rate_limit, client_address) {
     http::Request req;
     req.remote_addr = "10.1.2.3:51515";
     CHECK_EQ(api::client_ip(req), std::string("10.1.2.3"));
+    // From an untrusted peer, X-Forwarded-For is ignored: a client could put
+    // anything there and pick a fresh rate-limit bucket for every request.
     req.headers.set("X-Forwarded-For", " 203.0.113.9 , 10.0.0.1");
-    CHECK_EQ(api::client_ip(req), std::string("203.0.113.9"));
+    CHECK_EQ(api::client_ip(req), std::string("10.1.2.3"));
+    CHECK_EQ(api::client_ip(req, {"10.9.9.9"}), std::string("10.1.2.3"));
+
+    // Behind a trusted proxy, the nearest untrusted hop is the client.
+    const std::vector<std::string> proxies = {"10.1.2.3", "10.0.0.1"};
+    CHECK_EQ(api::client_ip(req, proxies), std::string("203.0.113.9"));
+    // Entries a client prepended itself are ignored.
+    req.headers.set("X-Forwarded-For", "1.1.1.1, 2.2.2.2, 203.0.113.9");
+    CHECK_EQ(api::client_ip(req, proxies), std::string("203.0.113.9"));
+    // No usable header: the proxy's own address.
+    req.headers.set("X-Forwarded-For", "10.0.0.1");
+    CHECK_EQ(api::client_ip(req, proxies), std::string("10.1.2.3"));
+    req.headers.set("X-Forwarded-For", "");
+    CHECK_EQ(api::client_ip(req, proxies), std::string("10.1.2.3"));
+    // IPv6 peers.
+    http::Request v6;
+    v6.remote_addr = "::1:40000";
+    CHECK_EQ(api::client_ip(v6), std::string("::1"));
+}
+
+TEST(rate_limit, forwarded_for_cannot_evade_the_limit) {
+    const std::vector<std::pair<std::string, std::string>> form = {
+        {"Content-Type", "application/x-www-form-urlencoded"}};
+    auto attempt = [&](testing::TestApp& api, const std::string& user, const std::string& spoof) {
+        auto headers = form;
+        headers.emplace_back("X-Forwarded-For", spoof);
+        return api.call("POST", "/services/oauth2/token",
+                        "grant_type=password&username=" + url::percent_encode(user) + "&password=wrong-pass1", {},
+                        headers)
+            .status;
+    };
+    {
+        Config config = testing::test_config();
+        config.set("limits.public_requests_per_minute", "6");  // burst of 3
+        testing::TestApp api(config);
+        const std::string user = testing::address("spoofer");
+        api.signup("Spoof Co", user, "Spoofing2026");  // uses one token
+        CHECK_EQ(attempt(api, user, "198.51.100.1"), 400);
+        CHECK_EQ(attempt(api, user, "198.51.100.2"), 400);
+        CHECK_EQ(attempt(api, user, "198.51.100.3"), 429);
+        CHECK_EQ(attempt(api, user, "198.51.100.4"), 429);
+    }
+    {
+        // With the harness's peer (127.0.0.1) declared a trusted proxy, each
+        // forwarded client gets its own bucket.
+        Config config = testing::test_config();
+        config.set("limits.public_requests_per_minute", "6");
+        config.set("server.trusted_proxies", "127.0.0.1");
+        testing::TestApp api(config);
+        const std::string user = testing::address("proxied");
+        api.call("POST", "/services/signup",
+                 R"({"company":"Proxied","username":")" + user + R"(","lastName":"P","password":"Proxied2026"})", {},
+                 {{"Content-Type", "application/json"}, {"X-Forwarded-For", "192.0.2.99"}});
+        for (int i = 0; i < 3; ++i) CHECK_EQ(attempt(api, user, "198.51.100.1"), 400);
+        CHECK_EQ(attempt(api, user, "198.51.100.1"), 429);
+        CHECK_EQ(attempt(api, user, "198.51.100.2"), 400);
+    }
 }
 
 TEST(rate_limit, login_endpoint_is_throttled) {

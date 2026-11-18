@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tropibyte, Inc.
 
+#include <algorithm>
 #include <shared_mutex>
 
 #include "api/context.hpp"
@@ -8,6 +9,7 @@
 #include "util/strutil.hpp"
 #include "util/time.hpp"
 #include "util/url.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -28,7 +30,19 @@ url::Params oauth_params(const http::Request& req) {
     return out;
 }
 
-http::Response token_response(const LoginResult& r) {
+/// Whether the session cookie gets the Secure flag: when configured, or
+/// when a trusted TLS-terminating proxy says the client used HTTPS. (The
+/// server itself speaks plain HTTP, so it can't be unconditional.)
+bool secure_cookie(const ApiContext& ctx, const http::Request& req) {
+    if (ctx.config.get_bool("server.secure_cookies", false)) return true;
+    const std::vector<std::string> proxies = str::split_trimmed(ctx.config.get("server.trusted_proxies"), ',');
+    const size_t colon = req.remote_addr.rfind(':');
+    const std::string peer = colon == std::string::npos ? req.remote_addr : req.remote_addr.substr(0, colon);
+    return std::find(proxies.begin(), proxies.end(), peer) != proxies.end() &&
+           str::iequals(str::trim(req.headers.get("X-Forwarded-Proto")), "https");
+}
+
+http::Response token_response(const LoginResult& r, bool secure) {
     json::Value body = json::Value::object();
     body.set("access_token", r.access_token);
     body.set("refresh_token", r.refresh_token);
@@ -40,7 +54,10 @@ http::Response token_response(const LoginResult& r) {
     body.set("issued_at", std::to_string(r.issued_at));
     body.set("expires_in", r.expires_in);
     http::Response resp = json_response(200, body);
-    resp.headers.add("Set-Cookie", "sid=" + r.access_token + "; Path=/; HttpOnly");
+    // SameSite keeps browsers from attaching the session to cross-site
+    // requests (CSRF); cross-origin API access goes through CORS and tokens.
+    resp.headers.add("Set-Cookie", "sid=" + r.access_token + "; Path=/; HttpOnly; SameSite=Lax" +
+                                       std::string(secure ? "; Secure" : ""));
     resp.headers.set("Cache-Control", "no-store");
     return resp;
 }
@@ -57,12 +74,12 @@ void register_auth_routes(http::Router& r, ApiContext& ctx) {
             if (username.empty() || password.empty()) {
                 throw ApiError(400, "invalid_request", "username and password are required");
             }
-            return token_response(ctx.auth.password_login(username, password, req.remote_addr));
+            return token_response(ctx.auth.password_login(username, password, req.remote_addr), secure_cookie(ctx, req));
         }
         if (grant == "refresh_token") {
             const std::string token = url::param(p, "refresh_token");
             if (token.empty()) throw ApiError(400, "invalid_request", "refresh_token is required");
-            return token_response(ctx.auth.refresh(token));
+            return token_response(ctx.auth.refresh(token), secure_cookie(ctx, req));
         }
         throw ApiError(400, "unsupported_grant_type", "grant type not supported");
     });
@@ -73,13 +90,14 @@ void register_auth_routes(http::Router& r, ApiContext& ctx) {
         if (!token.empty()) ctx.auth.revoke(token);
         http::Response resp;
         resp.status = 200;
-        resp.headers.add("Set-Cookie", "sid=; Path=/; Max-Age=0");
+        resp.headers.add("Set-Cookie", "sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" +
+                                           std::string(secure_cookie(ctx, req) ? "; Secure" : ""));
         return resp;
     });
 
     r.get("/services/oauth2/userinfo", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               const auth::User* u = who.org->users.find(who.user_id);
               json::Value v = json::Value::object();
               v.set("user_id", who.user_id);

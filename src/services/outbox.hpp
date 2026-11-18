@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -20,7 +22,12 @@ struct OutgoingEmail {
     std::string subject;
     std::string body;
     int64_t queued_at = 0;
+    /// The body carries a credential (a password-reset code). It is kept
+    /// for delivery but never shown through the API or written to the log:
+    /// anyone who could read it could take over the recipient's account.
+    bool confidential = false;
 
+    /// The API view. Confidential bodies are withheld.
     json::Value to_json() const;
 };
 
@@ -28,6 +35,7 @@ struct OutgoingEmail {
 /// development it is only logged.
 class Outbox : public engine::RecordHooks {
 public:
+    /// Keeps up to `capacity` messages per org.
     explicit Outbox(size_t capacity = 1000) : capacity_(capacity) {}
 
     void email(engine::Org& org, const std::string& to_user_id, const std::string& subject,
@@ -35,14 +43,15 @@ public:
 
     /// For callers that know the address (password resets).
     void send(const std::string& org_id, const std::string& to_user_id, const std::string& to_address,
-              const std::string& subject, const std::string& body);
+              const std::string& subject, const std::string& body, bool confidential = false);
 
     std::vector<OutgoingEmail> recent(const std::string& org_id, size_t limit) const;
 
 private:
     size_t capacity_;
     mutable std::mutex mu_;
-    std::deque<OutgoingEmail> messages_;
+    // Per org, so one busy org can't push every other org's mail out.
+    std::map<std::string, std::deque<OutgoingEmail>> messages_;
 };
 
 /// Forwards record events to several hook implementations.

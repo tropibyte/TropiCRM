@@ -4,9 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <regex>
 
 #include "formula/internal.hpp"
+#include "util/regex.hpp"
 #include "util/strutil.hpp"
 
 namespace tcrm::formula {
@@ -103,12 +103,11 @@ int64_t to_date(const FieldValue& v, Context& ctx, size_t pos) {
     fail("expected a date", pos);
 }
 
-std::regex compile_regex(const std::string& pattern, size_t pos) {
-    try {
-        return std::regex(pattern, std::regex::ECMAScript);
-    } catch (const std::regex_error&) {
-        fail("invalid regular expression", pos);
-    }
+regex::Regex compile_regex(const std::string& pattern, size_t pos) {
+    regex::Regex re;
+    std::string error;
+    if (!regex::Regex::compile(pattern, &re, &error)) fail("invalid regular expression: " + error, pos);
+    return re;
 }
 
 FieldValue call(const Node& n, Context& ctx) {
@@ -221,9 +220,8 @@ FieldValue call(const Node& n, Context& ctx) {
         return FieldValue::string(f == "LPAD" ? fill + s : s + fill);
     }
     if (f == "REGEX") {
-        const std::regex re = compile_regex(to_text(a[1]), pos);
-        const std::string s = to_text(a[0]);
-        return FieldValue::boolean(std::regex_match(s, re));
+        const regex::Regex re = compile_regex(to_text(a[1]), pos);
+        return FieldValue::boolean(re.full_match(to_text(a[0])));
     }
     if (f == "ROUND") {
         if (a[0].is_null()) return a[0];
@@ -341,6 +339,46 @@ bool is_blank(const FieldValue& v) {
     return v.is_null() || (v.kind() == ValueKind::String && v.as_string().empty());
 }
 
+namespace {
+
+/// One non-short-circuit binary operator.
+FieldValue apply_binary(const std::string& op, const FieldValue& l, const FieldValue& r, size_t pos) {
+    if (op == "&") return FieldValue::string(to_text(l) + to_text(r));
+    if (op == "=" || op == "!=") {
+        bool eq;
+        if (is_blank(l) || is_blank(r)) {
+            eq = is_blank(l) && is_blank(r);
+        } else {
+            eq = compare_values(l, r, pos) == 0;
+        }
+        return FieldValue::boolean(op == "=" ? eq : !eq);
+    }
+    if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+        if (l.is_null() || r.is_null()) return FieldValue::boolean(false);
+        const int c = compare_values(l, r, pos);
+        if (op == "<") return FieldValue::boolean(c < 0);
+        if (op == "<=") return FieldValue::boolean(c <= 0);
+        if (op == ">") return FieldValue::boolean(c > 0);
+        return FieldValue::boolean(c >= 0);
+    }
+    return arithmetic(op, l, r, pos);
+}
+
+}  // namespace
+
+namespace {
+
+/// Infinity and NaN can't be stored: they aren't valid JSON, so a record
+/// holding one made the org's snapshot unreadable. Overflow is an error.
+const FieldValue& finite(const FieldValue& v, size_t pos) {
+    if (v.kind() == ValueKind::Double && !std::isfinite(v.as_double())) {
+        fail("numeric result out of range", pos);
+    }
+    return v;
+}
+
+}  // namespace
+
 FieldValue eval_node(const Node& n, Context& ctx) {
     switch (n.kind) {
         case Node::Kind::Literal: return n.literal;
@@ -354,36 +392,25 @@ FieldValue eval_node(const Node& n, Context& ctx) {
             return num(-to_number(v, n.pos));
         }
         case Node::Kind::Binary: {
-            const std::string& op = n.name;
-            if (op == "&&") {
-                return FieldValue::boolean(truthy(eval_node(*n.args[0], ctx)) && truthy(eval_node(*n.args[1], ctx)));
-            }
-            if (op == "||") {
-                return FieldValue::boolean(truthy(eval_node(*n.args[0], ctx)) || truthy(eval_node(*n.args[1], ctx)));
-            }
-            const FieldValue l = eval_node(*n.args[0], ctx);
-            const FieldValue r = eval_node(*n.args[1], ctx);
-            if (op == "&") return FieldValue::string(to_text(l) + to_text(r));
-            if (op == "=" || op == "!=") {
-                bool eq;
-                if (is_blank(l) || is_blank(r)) {
-                    eq = is_blank(l) && is_blank(r);
+            // A left fold over the chain: the same result, in the same
+            // order, as evaluating ((args[0] op args[1]) op args[2]) ...,
+            // but without recursing once per operator. && and || still
+            // skip their right operand when the result is already known.
+            FieldValue acc = eval_node(*n.args[0], ctx);
+            for (size_t i = 1; i < n.args.size(); ++i) {
+                const Node::Operator& op = n.ops[i - 1];
+                if (op.name == "&&") {
+                    acc = FieldValue::boolean(truthy(acc) && truthy(eval_node(*n.args[i], ctx)));
+                } else if (op.name == "||") {
+                    acc = FieldValue::boolean(truthy(acc) || truthy(eval_node(*n.args[i], ctx)));
                 } else {
-                    eq = compare_values(l, r, n.pos) == 0;
+                    const FieldValue r = eval_node(*n.args[i], ctx);
+                    acc = finite(apply_binary(op.name, acc, r, op.pos), op.pos);
                 }
-                return FieldValue::boolean(op == "=" ? eq : !eq);
             }
-            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
-                if (l.is_null() || r.is_null()) return FieldValue::boolean(false);
-                const int c = compare_values(l, r, n.pos);
-                if (op == "<") return FieldValue::boolean(c < 0);
-                if (op == "<=") return FieldValue::boolean(c <= 0);
-                if (op == ">") return FieldValue::boolean(c > 0);
-                return FieldValue::boolean(c >= 0);
-            }
-            return arithmetic(op, l, r, n.pos);
+            return acc;
         }
-        case Node::Kind::Call: return call(n, ctx);
+        case Node::Kind::Call: return finite(call(n, ctx), n.pos);
     }
     return FieldValue::null();
 }

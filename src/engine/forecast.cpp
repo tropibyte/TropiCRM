@@ -10,6 +10,7 @@
 
 #include "engine/record_service.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 namespace {
@@ -69,7 +70,7 @@ std::pair<int64_t, int64_t> current_quarter(const Org& org) {
 
 Forecast build_forecast(const Principal& who, int64_t start_day, int64_t end_day) {
     const Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     Forecast f;
     f.user_id = who.user_id;
     f.currency = org.settings.currency;

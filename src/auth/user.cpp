@@ -160,7 +160,7 @@ const User* UserStore::find_by_username(const std::string& username) const {
 
 void UserStore::add(User user) {
     if (find_by_username(user.username) != nullptr) {
-        throw errors::bad_request("DUPLICATE_USERNAME", "Username " + user.username + " is taken", {"username"});
+        throw errors::conflict("DUPLICATE_USERNAME", "Username " + user.username + " is taken", {"username"});
     }
     user.username = str::to_lower(user.username);
     users_.push_back(std::move(user));

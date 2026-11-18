@@ -13,7 +13,8 @@ json::Value OutgoingEmail::to_json() const {
     v.set("toUserId", to_user_id);
     v.set("toAddress", to_address);
     v.set("subject", subject);
-    v.set("body", body);
+    v.set("body", confidential ? std::string("[withheld: contains a password reset code]") : body);
+    v.set("confidential", confidential);
     v.set("queuedAt", timeutil::format_datetime(queued_at));
     return v;
 }
@@ -25,7 +26,7 @@ void Outbox::email(engine::Org& org, const std::string& to_user_id, const std::s
 }
 
 void Outbox::send(const std::string& org_id, const std::string& to_user_id, const std::string& to_address,
-                  const std::string& subject, const std::string& body) {
+                  const std::string& subject, const std::string& body, bool confidential) {
     OutgoingEmail m;
     m.org_id = org_id;
     m.to_user_id = to_user_id;
@@ -33,19 +34,23 @@ void Outbox::send(const std::string& org_id, const std::string& to_user_id, cons
     m.subject = subject;
     m.body = body;
     m.queued_at = timeutil::now_ms();
+    m.confidential = confidential;
+    // Not the body: it can hold a password-reset code or record data. It
+    // stays available to administrators through the outbox API.
     log::info("outbox", org_id, ": to=", to_address.empty() ? to_user_id : to_address, " subject=\"", subject,
-              "\" body=\"", body, "\"");
+              "\" (", body.size(), " bytes)");
     std::lock_guard<std::mutex> lock(mu_);
-    messages_.push_back(std::move(m));
-    while (messages_.size() > capacity_) messages_.pop_front();
+    std::deque<OutgoingEmail>& q = messages_[org_id];
+    q.push_back(std::move(m));
+    while (q.size() > capacity_) q.pop_front();
 }
 
 std::vector<OutgoingEmail> Outbox::recent(const std::string& org_id, size_t limit) const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<OutgoingEmail> out;
-    for (auto it = messages_.rbegin(); it != messages_.rend() && out.size() < limit; ++it) {
-        if (it->org_id == org_id) out.push_back(*it);
-    }
+    auto it = messages_.find(org_id);
+    if (it == messages_.end()) return out;
+    for (auto m = it->second.rbegin(); m != it->second.rend() && out.size() < limit; ++m) out.push_back(*m);
     return out;
 }
 

@@ -114,7 +114,7 @@ validation rule), null counts as false. Use `ISBLANK`, `BLANKVALUE` and
 | `LPAD(text, width [, pad])`, `RPAD(…)` | Pads (or truncates) to `width` characters. `pad` defaults to a space. |
 | `TEXT(value)` | Converts a number, date, date/time or boolean to text. |
 | `VALUE(text)` | Parses a number; an error if the text isn't numeric. |
-| `REGEX(text, pattern)` | `TRUE` if the whole text matches the ECMAScript regular expression. |
+| `REGEX(text, pattern)` | `TRUE` if the whole text matches the regular expression (see below). |
 | `HYPERLINK(url, label)` | Display text for a link. |
 | `IMAGE(url, alt [, height])` | Display text for an image (the alt text). |
 | `BR()` | A line break. |
@@ -211,3 +211,19 @@ Display name with a fallback:
 ```text
 BLANKVALUE(Nickname__c, FirstName) & " " & UPPER(LEFT(LastName, 1)) & "."
 ```
+
+## Regular expressions
+
+`REGEX` supports the commonly used part of ECMAScript syntax: literal
+characters and escaped punctuation (`\.`), `.` (any character except a line
+break), character classes (`[a-z0-9_]`, `[^,]`), `\d \D \w \W \s \S`,
+`\t \n \r \f \v \0 \xHH`, groups `(...)` and `(?:...)`, alternation `|`,
+the quantifiers `* + ? {n} {n,} {n,m}` (a trailing `?` is accepted), and the
+assertions `^ $ \b \B`. The whole text must match. Backreferences and
+lookaround aren't supported; a pattern using them is an error. Patterns
+are limited to 1,000 characters and repeat counts to 1,000. Matching takes
+time proportional to the length of the text, however the pattern is
+written, and works on bytes.
+
+Numeric results that overflow (for example `10 ^ 400`) are errors; a formula
+field whose value would overflow is left blank.

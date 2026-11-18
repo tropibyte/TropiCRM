@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tropibyte, Inc.
 
+#include <algorithm>
 #include <cctype>
 #include <set>
 
@@ -188,14 +189,51 @@ private:
         return false;
     }
 
+    /// Records the height of a node whose arguments are complete and rejects
+    /// trees taller than kMaxDepth.
+    static NodePtr seal(NodePtr n) {
+        size_t tallest = 0;
+        for (const NodePtr& a : n->args) tallest = std::max(tallest, a->height);
+        n->height = tallest + 1;
+        if (n->height > kMaxDepth) throw FormulaError("formula is nested too deeply", n->pos);
+        return n;
+    }
+
+    /// Runs one recursive step of the parser (parenthesis, argument list,
+    /// unary operator or right-associative ^), refusing to go deeper than
+    /// kMaxDepth. Parentheses don't create nodes, so seal() alone can't
+    /// bound this recursion.
+    template <typename Parse>
+    NodePtr nested(Parse parse) {
+        if (depth_ >= kMaxDepth) throw FormulaError("formula is nested too deeply", peek().pos);
+        ++depth_;
+        NodePtr n = parse();
+        --depth_;
+        return n;
+    }
+
+    /// Applies `op` to `l` and `r`. When `l` is already a chain, the operator
+    /// and operand are appended to it instead of nesting it one level deeper:
+    /// a chain is evaluated as a left fold, and folding [a, b, c] is by
+    /// definition (a op b) op c, so this never changes the meaning -- even
+    /// when `l` came from parentheses or a different precedence level. Long
+    /// flat expressions like "a & b & c & ..." thus stay one level tall.
     static NodePtr binary(std::string op, NodePtr l, NodePtr r, size_t pos) {
+        if (l->kind == Node::Kind::Binary) {
+            const size_t height = std::max(l->height, r->height + 1);
+            if (height > kMaxDepth) throw FormulaError("formula is nested too deeply", pos);
+            l->height = height;
+            l->ops.push_back({std::move(op), pos});
+            l->args.push_back(std::move(r));
+            return l;
+        }
         auto n = std::make_unique<Node>();
         n->kind = Node::Kind::Binary;
-        n->name = std::move(op);
         n->pos = pos;
+        n->ops.push_back({std::move(op), pos});
         n->args.push_back(std::move(l));
         n->args.push_back(std::move(r));
-        return n;
+        return seal(std::move(n));
     }
 
     NodePtr parse_or() {
@@ -283,7 +321,7 @@ private:
     NodePtr parse_power() {
         NodePtr l = parse_unary();
         const size_t pos = peek().pos;
-        if (accept_op("^")) return binary("^", std::move(l), parse_power(), pos);
+        if (accept_op("^")) return binary("^", std::move(l), nested([this] { return parse_power(); }), pos);
         return l;
     }
 
@@ -295,10 +333,10 @@ private:
             n->kind = Node::Kind::Unary;
             n->name = op;
             n->pos = pos;
-            n->args.push_back(parse_unary());
-            return n;
+            n->args.push_back(nested([this] { return parse_unary(); }));
+            return seal(std::move(n));
         }
-        if (accept_op("+")) return parse_unary();
+        if (accept_op("+")) return nested([this] { return parse_unary(); });
         return parse_primary();
     }
 
@@ -317,7 +355,7 @@ private:
                 n->literal = FieldValue::string(t.text);
                 return n;
             case Tok::LParen: {
-                NodePtr inner = parse_or();
+                NodePtr inner = nested([this] { return parse_or(); });
                 if (next().type != Tok::RParen) throw FormulaError("expected ')'", toks_[i_ - 1].pos);
                 return inner;
             }
@@ -328,7 +366,7 @@ private:
                     n->name = str::to_upper(t.text);
                     if (peek().type != Tok::RParen) {
                         while (true) {
-                            n->args.push_back(parse_or());
+                            n->args.push_back(nested([this] { return parse_or(); }));
                             if (peek().type == Tok::Comma) {
                                 ++i_;
                                 continue;
@@ -338,7 +376,7 @@ private:
                     }
                     if (next().type != Tok::RParen) throw FormulaError("expected ')' after arguments", t.pos);
                     check_function(*n);
-                    return n;
+                    return seal(std::move(n));
                 }
                 if (str::iequals(t.text, "true") || str::iequals(t.text, "false")) {
                     n->kind = Node::Kind::Literal;
@@ -369,6 +407,7 @@ private:
 
     std::vector<Token> toks_;
     size_t i_ = 0;
+    size_t depth_ = 0;
 };
 
 void collect_fields(const Node& n, std::set<std::string>* out) {

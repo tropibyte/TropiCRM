@@ -4,6 +4,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -34,8 +35,10 @@ struct Webhook {
 std::vector<Webhook> load_webhooks(const engine::Org& org);
 void store_webhooks(engine::Org& org, const std::vector<Webhook>& hooks);
 
-/// Validates a webhook definition from the API. Throws ApiError.
-void validate_webhook(const Webhook& w);
+/// Validates a webhook definition from the API. Throws ApiError. Unless
+/// `allow_private_networks`, URLs naming localhost or a non-public IP
+/// address are refused (hostnames are also checked when delivering).
+void validate_webhook(const Webhook& w, bool allow_private_networks);
 
 struct DeliveryRecord {
     std::string org_id;
@@ -55,7 +58,9 @@ struct DeliveryRecord {
 /// exponential backoff.
 class WebhookService : public engine::RecordHooks {
 public:
-    WebhookService(size_t workers, int timeout_ms, int max_attempts);
+    /// Without `allow_private_networks`, deliveries only go to public
+    /// addresses, so webhooks can't be aimed at internal services.
+    WebhookService(size_t workers, int timeout_ms, int max_attempts, bool allow_private_networks = false);
     ~WebhookService() override;
 
     void start();
@@ -70,6 +75,8 @@ public:
     size_t pending() const;
 
     static std::string signature(const std::string& secret, const std::string& body);
+
+    bool allow_private_networks() const { return allow_private_networks_; }
 
 private:
     struct Delivery {
@@ -86,6 +93,7 @@ private:
     size_t worker_count_;
     int timeout_ms_;
     int max_attempts_;
+    bool allow_private_networks_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<Delivery> queue_;

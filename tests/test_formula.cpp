@@ -188,3 +188,65 @@ TEST(formula, syntax_errors) {
     const auto refs = f.referenced_fields();
     CHECK_EQ(refs.size(), size_t{3});
 }
+
+TEST(formula, nesting_limits) {
+    auto rejected = [](const std::string& src) {
+        try {
+            Formula::compile(src);
+        } catch (const formula::FormulaError& e) {
+            return std::string(e.what()).find("nested too deeply") != std::string::npos;
+        }
+        return false;
+    };
+    auto repeat = [](const std::string& s, size_t n) {
+        std::string out;
+        for (size_t i = 0; i < n; ++i) out += s;
+        return out;
+    };
+    const size_t max = formula::kMaxDepth;
+
+    // Parentheses: up to the limit is fine, one more is not.
+    CHECK_EQ(eval(std::string(max, '(') + "7" + std::string(max, ')')).as_int(), int64_t{7});
+    CHECK(rejected(std::string(max + 1, '(') + "7" + std::string(max + 1, ')')));
+    // Flat operator chains aren't nesting: any length is fine.
+    CHECK_EQ(eval("1" + repeat("+1", 100000)).as_int(), int64_t{100001});
+    CHECK_EQ(eval("\"a\"" + repeat(" & \"a\"", 20000)).as_string(), std::string(20001, 'a'));
+    CHECK(formula::truthy(eval("true" + repeat(" && 1 = 1", 5000) + repeat(" || false", 5000))));
+    // ...but what's inside them still counts.
+    CHECK(rejected("1 + " + std::string(max + 1, '(') + "1" + std::string(max + 1, ')') + " + 1"));
+    // Other recursive forms, far past anything the stack could take.
+    CHECK(rejected(std::string(100000, '(') + "1" + std::string(100000, ')')));
+    CHECK(rejected(repeat("-", 100000) + "1"));
+    CHECK(rejected(repeat("NOT ", 100000) + "true"));
+    CHECK(rejected(repeat("2^", 100000) + "2"));
+    CHECK(rejected(repeat("ABS(", 100000) + "1" + repeat(")", 100000)));
+    // Realistic formulas are nowhere near the limit.
+    CHECK_EQ(eval(repeat("IF(true, ", 30) + "5" + repeat(", 0)", 30)).as_int(), int64_t{5});
+}
+
+TEST(formula, operator_chains_keep_their_meaning) {
+    // Chains are evaluated as a left fold; these pin down that it matches the
+    // usual left-to-right grouping and precedence.
+    CHECK_EQ(eval("100 - 10 - 5 - 1").as_int(), int64_t{84});
+    CHECK_NEAR(eval("64 / 4 / 2 / 2").as_double(), 4.0, 1e-12);
+    CHECK_EQ(eval("10 - (2 - 3)").as_int(), int64_t{11});
+    CHECK_EQ(eval("(10 - 2) - 3").as_int(), int64_t{5});
+    CHECK_EQ(eval("2 + 3 * 4 - 6 / 2").as_int(), int64_t{11});
+    CHECK_EQ(eval("(1 + 2) ^ 2").as_int(), int64_t{9});
+    CHECK_EQ(eval("(1 + 1) ^ 2 ^ 3").as_int(), int64_t{256});
+    CHECK_EQ(eval("1 & 2 + 3 & 4").as_string(), std::string("154"));
+    CHECK(formula::truthy(eval("1 + 1 = 2 && 3 > 2 || false")));
+    CHECK(!formula::truthy(eval("(false || true) && false")));
+    // && and || still short-circuit inside long chains: Missing would throw.
+    CHECK(!formula::truthy(eval("true && false && Missing && Missing")));
+    CHECK(formula::truthy(eval("false || true || Missing")));
+    CHECK(formula::truthy(eval("false && Missing || true")));
+    CHECK_THROWS_AS(eval("true && Missing"), formula::FormulaError);
+    // Errors still point at the operator that failed.
+    try {
+        eval("1 + 2 + 3 / 0");
+        testing::record_failure(__FILE__, __LINE__, "division by zero didn't throw");
+    } catch (const formula::FormulaError& e) {
+        CHECK_EQ(e.position(), size_t{10});
+    }
+}

@@ -9,12 +9,27 @@
 #include "meta/codec.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
 
-const std::set<std::string> kAdminOnlyFields = {"username", "profileId", "profileName", "roleId", "managerId",
+// Lowercase, because apply_user_fields() matches keys case-insensitively:
+// checking the exact spelling would let "ProfileName" through.
+const std::set<std::string> kAdminOnlyFields = {"username", "profileid", "profilename", "roleid", "managerid",
                                                 "active"};
+
+/// A user as returned by the API. User::to_json() is the storage format and
+/// includes credentials (password hash and salt, reset token hash, API key
+/// hashes) that must never leave the server.
+json::Value user_to_api_json(const auth::User& u) {
+    json::Value v = u.to_json();
+    for (const char* secret : {"passwordHash", "passwordSalt", "passwordIterations", "resetTokenHash",
+                               "resetExpiresAt", "apiKeys"}) {
+        v.erase(secret);
+    }
+    return v;
+}
 
 /// Applies user attributes from a request body. Field names are matched
 /// case-insensitively, like everywhere else in the API.
@@ -70,11 +85,11 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
 
     r.get(base, authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const auth::User& u : who.org->users.all()) {
                   if (!u.active && !who.profile.manage_users) continue;
-                  records.push_back(u.to_json());
+                  records.push_back(user_to_api_json(u));
               }
               json::Value v = json::Value::object();
               v.set("totalSize", records.size());
@@ -84,10 +99,10 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
 
     r.get(base + "/{id}", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               const auth::User* u = who.org->users.find(resolve_me(who, req.path_param("id")));
               if (u == nullptr) throw errors::not_found();
-              return json_response(200, u->to_json());
+              return json_response(200, user_to_api_json(*u));
           }));
 
     r.post(base, authed(ctx, [&ctx](http::Request& req) {
@@ -97,7 +112,7 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                engine::Org& org = *who.org;
                auth::User u;
                {
-                   std::unique_lock<std::shared_mutex> lock(org.mutex());
+                   engine::OrgWriteLock lock(org);
                    u.id = org.new_id("005");
                    u.username = str::to_lower(str::trim(body.get_string("username")));
                    if (u.username.find('@') == std::string::npos) {
@@ -114,10 +129,21 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                        if (!auth::password_meets_policy(password, &reason)) throw errors::invalid_field("password", reason);
                        auth::set_password(&u, password, ctx.auth.settings().pbkdf2_iterations);
                    }
-                   org.users.add(u);
+                   // Usernames are unique across every org, not just this one:
+                   // the registry maps a username to the org it logs in to.
+                   if (!ctx.registry.reserve_username(u.username, org.id())) {
+                       throw errors::conflict("DUPLICATE_USERNAME", "Username " + u.username + " is taken",
+                                                 {"username"});
+                   }
+                   engine::undo_on_rollback([&ctx, name = u.username] { ctx.registry.unindex_user(name); });
+                   try {
+                       org.users.add(u);
+                   } catch (...) {
+                       ctx.registry.unindex_user(u.username);
+                       throw;
+                   }
                    org.save_users();
                }
-               ctx.registry.index_user(u.username, org.id());
                audit(ctx, who, "Manage Users", "Created user", u.username);
                if (body.get_string("password").empty()) ctx.auth.forgot_password(u.username);
                json::Value v = json::Value::object();
@@ -134,13 +160,13 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                 const json::Value body = body_object(req);
                 if (!admin) {
                     for (const auto& [key, v] : body.as_object()) {
-                        if (kAdminOnlyFields.count(key) != 0) {
+                        if (kAdminOnlyFields.count(str::to_lower(key)) != 0) {
                             throw errors::forbidden("Only administrators can change " + key);
                         }
                     }
                 }
                 engine::Org& org = *who.org;
-                std::unique_lock<std::shared_mutex> lock(org.mutex());
+                engine::OrgWriteLock lock(org);
                 auth::User* u = find_user(org, id);
                 auth::User updated = *u;
                 apply_user_fields(org, body, &updated);
@@ -160,7 +186,7 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                if (!admin && id != who.user_id) throw errors::forbidden();
                const json::Value body = body_object(req);
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                auth::User* u = find_user(org, id);
                if (id == who.user_id && !auth::check_password(*u, body.get_string("currentPassword"))) {
                    throw errors::bad_request("INVALID_PASSWORD", "The current password is incorrect");
@@ -170,13 +196,13 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                if (!auth::password_meets_policy(next, &reason)) throw errors::invalid_field("newPassword", reason);
                auth::set_password(u, next, ctx.auth.settings().pbkdf2_iterations);
                org.save_users();
-               ctx.tokens.revoke_refresh_for_user(u->id);
+               engine::after_commit([&ctx, id = u->id] { ctx.tokens.revoke_refresh_for_user(id); });
                return http::Response::no_content();
            }));
 
     r.get(base + "/me/apikeys", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               const auth::User* u = who.org->users.find(who.user_id);
               json::Value records = json::Value::array();
               for (const auth::ApiKey& k : u->api_keys) {
@@ -197,7 +223,7 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                const engine::Principal& who = principal(req);
                const json::Value body = body_object(req);
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                auth::User* u = find_user(org, who.user_id);
                if (u->api_keys.size() >= 10) throw errors::bad_request("LIMIT_EXCEEDED", "At most 10 API keys per user");
                const std::string key = ctx.auth.create_api_key(org, u, body.get_string("label", "API key"));
@@ -212,7 +238,7 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
     r.del(base + "/me/apikeys/{keyId}", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               auth::User* u = find_user(org, who.user_id);
               const size_t before = u->api_keys.size();
               u->api_keys.erase(std::remove_if(u->api_keys.begin(), u->api_keys.end(),

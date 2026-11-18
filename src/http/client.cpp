@@ -3,6 +3,9 @@
 
 #include "http/client.hpp"
 
+#include <algorithm>
+#include <chrono>
+
 #include "http/socket.hpp"
 #include "util/strutil.hpp"
 
@@ -30,7 +33,9 @@ bool decode_chunked(std::string_view in, std::string* out) {
         const size_t semi = size_line.find(';');
         if (semi != std::string_view::npos) size_line = size_line.substr(0, semi);
         size_t size = 0;
-        for (char c : str::trim(size_line)) {
+        const std::string_view digits = str::trim(size_line);
+        if (digits.empty() || digits.size() > 15) return false;  // no overflow below
+        for (char c : digits) {
             int d = -1;
             if (c >= '0' && c <= '9') d = c - '0';
             else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
@@ -40,7 +45,7 @@ bool decode_chunked(std::string_view in, std::string* out) {
         }
         pos = eol + 2;
         if (size == 0) return true;
-        if (pos + size > in.size()) return false;
+        if (size > in.size() - pos) return false;
         out->append(in.substr(pos, size));
         pos += size + 2;
     }
@@ -55,7 +60,21 @@ bool send_request(Method method, const url::Url& target, const Headers& headers,
         if (error) *error = "only http:// targets are supported";
         return false;
     }
-    net::Socket sock = net::connect_tcp(target.host, target.port, options.timeout_ms, error);
+    // A CR or LF in the request line or a header would end it early and let
+    // the rest be read as further headers or a second request.
+    const std::string forbidden("\r\n\0", 3);
+    if ((target.host + target.path_and_query).find_first_of(forbidden + " ") != std::string::npos) {
+        if (error) *error = "invalid character in URL";
+        return false;
+    }
+    for (const auto& [name, value] : headers.fields()) {
+        if ((name + value).find_first_of(forbidden) != std::string::npos) {
+            if (error) *error = "invalid character in header " + name;
+            return false;
+        }
+    }
+    net::Socket sock =
+        net::connect_tcp(target.host, target.port, options.timeout_ms, error, options.public_addresses_only);
     if (!sock.valid()) return false;
 
     std::string req = std::string(method_name(method)) + " " + target.path_and_query + " HTTP/1.1\r\n";
@@ -76,8 +95,15 @@ bool send_request(Method method, const url::Url& target, const Headers& headers,
 
     std::string raw;
     char buf[8192];
-    while (true) {
-        const long n = sock.recv(buf, sizeof buf);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeout_ms);
+    while (raw.size() < options.max_response_bytes) {
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        long n = -1;
+        if (left > 0) {
+            sock.set_recv_timeout(static_cast<int>(left));
+            n = sock.recv(buf, std::min(sizeof buf, options.max_response_bytes - raw.size()));
+        }
         if (n < 0) {
             if (raw.empty()) {
                 if (error) *error = "no response (timeout or reset)";
@@ -113,8 +139,10 @@ bool send_request(Method method, const url::Url& target, const Headers& headers,
         pos = eol + 2;
     }
     std::string_view payload = std::string_view(raw).substr(head_end + 4);
+    const bool truncated = raw.size() >= options.max_response_bytes;
     if (str::iequals(resp.headers.get("Transfer-Encoding"), "chunked")) {
-        if (!decode_chunked(payload, &resp.body)) {
+        // A body cut off at max_response_bytes keeps what was decoded.
+        if (!decode_chunked(payload, &resp.body) && !truncated) {
             if (error) *error = "malformed chunked body";
             return false;
         }

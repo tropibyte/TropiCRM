@@ -58,14 +58,9 @@ FormulaCache& FormulaCache::instance() {
 }
 
 std::shared_ptr<const formula::Formula> FormulaCache::get(const std::string& source) {
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = cache_.find(source);
-        if (it != cache_.end()) return it->second;
-    }
+    if (auto cached = cache_.get(source)) return *cached;
     auto compiled = std::make_shared<const formula::Formula>(formula::Formula::compile(source));
-    std::lock_guard<std::mutex> lock(mu_);
-    cache_.emplace(source, compiled);
+    cache_.put(source, compiled);
     return compiled;
 }
 

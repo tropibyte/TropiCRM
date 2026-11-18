@@ -26,6 +26,7 @@
 #include "services/search.hpp"
 #include "services/webhooks.hpp"
 #include "util/config.hpp"
+#include "util/file_lock.hpp"
 #include "util/lru_cache.hpp"
 
 namespace tcrm {
@@ -73,6 +74,7 @@ private:
     void maintenance_loop();
 
     Config config_;
+    FileLock data_lock_;  // held while this process owns data.dir
     std::unique_ptr<engine::OrgRegistry> registry_;
     services::SearchService search_;
     services::Outbox outbox_;
@@ -90,6 +92,7 @@ private:
     std::unique_ptr<api::Authenticator> auth_;
     LruCache<std::string, json::Value> describe_cache_{512};
     std::unique_ptr<api::RateLimiter> public_limiter_;
+    std::vector<std::string> trusted_proxies_;  // server.trusted_proxies
     http::Router router_;
     std::unique_ptr<api::ApiContext> ctx_;
     std::unique_ptr<http::Server> server_;

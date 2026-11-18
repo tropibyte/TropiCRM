@@ -12,6 +12,7 @@
 #include "util/id.hpp"
 #include "util/log.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 namespace {
@@ -42,7 +43,8 @@ std::string find_matching_account(const Org& org, const Principal& who, const st
 
 LeadConvertResult convert_lead(RecordService& records, const Principal& who, const LeadConvertRequest& request) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // Account, contact, opportunity and the converted lead: all or nothing.
+    AtomicScope scope(org, records.real_hooks());
 
     std::string lead_id;
     if (!ids::normalize(request.lead_id, &lead_id)) throw errors::bad_request("MALFORMED_ID", "Malformed lead id");
@@ -157,6 +159,7 @@ LeadConvertResult convert_lead(RecordService& records, const Principal& who, con
     ++converted.version;
     org.db.put(converted);
     if (records.hooks()) records.hooks()->saved(org, *lead_obj, &lead, converted);
+    scope.commit();
     log::info("leads", org.id(), ": converted ", lead_id, " -> account ", result.account_id);
     return result;
 }

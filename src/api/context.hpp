@@ -68,9 +68,23 @@ void audit(ApiContext& ctx, const engine::Principal& who, const std::string& sec
 /// The authenticated principal attached by authed(). Throws 401 if absent.
 const engine::Principal& principal(const http::Request& req);
 
+/// How authed() runs a handler for a method other than GET and HEAD.
+enum class RequestTxn {
+    /// In one transaction on the caller's org (see engine::AtomicScope):
+    /// everything the request changes commits together, or -- if the handler
+    /// throws or returns an error status -- none of it does, and no webhook,
+    /// email or other side effect of it happens. Inside a transaction
+    /// already (a subrequest of an allOrNone composite), a savepoint.
+    PerRequest,
+    /// As is: for POSTs that only read (running a report) and handlers that
+    /// manage transactions themselves (composite, bulk jobs).
+    Manual,
+};
+
 /// Wraps a handler so it only runs for authenticated, API-enabled users in
-/// active orgs, counting the call against the org's daily limit.
-http::Handler authed(ApiContext& ctx, http::Handler handler);
+/// active orgs, counting the call against the org's daily limit. Write
+/// requests run as one transaction unless `txn` says otherwise.
+http::Handler authed(ApiContext& ctx, http::Handler handler, RequestTxn txn = RequestTxn::PerRequest);
 
 http::Response json_response(int status, const json::Value& body);
 http::Response error_response(const ApiError& e);

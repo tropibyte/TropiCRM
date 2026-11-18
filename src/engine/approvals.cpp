@@ -15,6 +15,7 @@
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 namespace {
@@ -218,7 +219,7 @@ std::string ApprovalService::resolve_approver(const Org& org, const ApprovalStep
 ApprovalRequest ApprovalService::submit(const Principal& who, const std::string& record_id,
                                         const std::string& comments) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, records_.real_hooks());
     std::string id18;
     if (!ids::normalize(record_id, &id18)) throw errors::bad_request("MALFORMED_ID", "Malformed record id");
     const meta::ObjectDef* obj = nullptr;
@@ -247,6 +248,7 @@ ApprovalRequest ApprovalService::submit(const Principal& who, const std::string&
             records_.hooks()->email(org, r.current_approver, "Approval requested: " + record_name(*obj, *rec),
                                     obj->label + " " + record_name(*obj, *rec) + " needs your approval.");
         }
+        scope.commit();
         return r;
     }
     throw errors::bad_request("NO_APPLICABLE_PROCESS", "No applicable approval process was found");
@@ -270,7 +272,10 @@ void ApprovalService::apply_outcome(Org& org, const Principal& who, const Approv
 ApprovalRequest ApprovalService::act(const Principal& who, const std::string& request_id, const std::string& action,
                                      const std::string& comments) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // The request's new state and the record update of its outcome go
+    // together: if the update fails (say, a validation rule rejects it), the
+    // request stays pending.
+    AtomicScope scope(org, records_.real_hooks());
     std::vector<ApprovalRequest> all = load_approval_requests(org);
     auto it = std::find_if(all.begin(), all.end(), [&](const ApprovalRequest& r) { return r.id == request_id; });
     if (it == all.end()) throw errors::not_found("No such approval request");
@@ -317,12 +322,13 @@ ApprovalRequest ApprovalService::act(const Principal& who, const std::string& re
                                         str::to_lower(approval_status_name(result.status)) + ".");
         }
     }
+    scope.commit();
     log::info("approvals", org.id(), ": ", result.id, " ", action, " by ", who.user_id);
     return result;
 }
 
 std::vector<ApprovalRequest> ApprovalService::pending_for(const Principal& who) const {
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     std::vector<ApprovalRequest> out;
     for (ApprovalRequest& r : load_approval_requests(*who.org)) {
         if (r.status == ApprovalStatus::Pending && r.current_approver == who.user_id) out.push_back(std::move(r));
@@ -331,7 +337,7 @@ std::vector<ApprovalRequest> ApprovalService::pending_for(const Principal& who) 
 }
 
 std::vector<ApprovalRequest> ApprovalService::submitted_by(const Principal& who) const {
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     std::vector<ApprovalRequest> out;
     for (ApprovalRequest& r : load_approval_requests(*who.org)) {
         if (r.submitter_id == who.user_id) out.push_back(std::move(r));

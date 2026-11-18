@@ -36,7 +36,10 @@ std::vector<Dashboard> load_dashboards(const engine::Org& org);
 void store_dashboards(engine::Org& org, const std::vector<Dashboard>& dashboards);
 
 /// Validates a dashboard definition. Throws ApiError.
-void validate_dashboard(const engine::Org& org, Dashboard* d);
+/// Validates a dashboard `creator` wants to save. Naming a running user
+/// other than yourself needs View All Data: the dashboard's reports run with
+/// that user's access for everyone who views it.
+void validate_dashboard(const engine::Org& org, const engine::Principal& creator, Dashboard* d);
 
 /// Runs every component's report and returns
 /// {"dashboard": ..., "components": [{"title", "display", "result"|"error"}]}.

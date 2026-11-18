@@ -6,6 +6,7 @@
 #include "api/context.hpp"
 #include "engine/records.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -82,7 +83,7 @@ void register_setup_routes(http::Router& r, ApiContext& ctx) {
               require(who.profile.view_setup || who.profile.customize_application, "run the health check");
               std::vector<Check> checks;
               {
-                  std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+                  engine::OrgReadLock lock(*who.org);
                   checks = run_checks(ctx, *who.org);
               }
               int passed = 0;
@@ -100,7 +101,7 @@ void register_setup_routes(http::Router& r, ApiContext& ctx) {
     r.get("/services/data/v1/recent", authed(ctx, [&ctx](http::Request& req) {
               const engine::Principal& who = principal(req);
               const std::vector<std::string> ids = ctx.recent.list(who.org->id(), who.user_id);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               engine::AccessChecker access(*who.org, who);
               json::Value records = json::Value::array();
               for (const std::string& id : ids) {

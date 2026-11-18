@@ -40,7 +40,9 @@ bool TokenService::verify(std::string_view token, TokenClaims* out, std::string*
     }
     const std::string_view payload = token.substr(0, last_dot);
     const std::string_view signature = token.substr(last_dot + 1);
-    if (sign(payload) != signature) {
+    // Constant-time: with an early-exit comparison, response timing would
+    // reveal how much of a forged signature is right, byte by byte.
+    if (!crypto::constant_time_equals(sign(payload), signature)) {
         if (reason) *reason = "bad signature";
         return false;
     }
@@ -61,8 +63,9 @@ bool TokenService::verify(std::string_view token, TokenClaims* out, std::string*
     c.scope = body.get_string("scope", "api");
     c.issued_at = body.get_int("iat");
     c.expires_at = body.get_int("exp");
-    // exp is in seconds, as in JWT.
-    if (c.expires_at < timeutil::now_ms() / 1000) {
+    // iat and exp are milliseconds since the epoch (see issue()). Comparing
+    // exp against seconds made every token look valid for decades.
+    if (c.expires_at <= timeutil::now_ms()) {
         if (reason) *reason = "token expired";
         return false;
     }
@@ -77,9 +80,31 @@ bool TokenService::verify(std::string_view token, TokenClaims* out, std::string*
     return true;
 }
 
-void TokenService::revoke(const std::string& token_id) {
+void TokenService::revoke(const std::string& token_id, int64_t expires_at) {
     std::lock_guard<std::mutex> lock(mu_);
-    revoked_.insert(token_id);
+    revoked_[token_id] = expires_at;
+}
+
+size_t TokenService::prune(int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t dropped = 0;
+    for (auto it = revoked_.begin(); it != revoked_.end();) {
+        if (it->second <= now_ms) {  // verify() rejects it as expired now
+            it = revoked_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = refresh_.begin(); it != refresh_.end();) {
+        if (it->second.expires_at < now_ms) {
+            it = refresh_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
 }
 
 std::string TokenService::issue_refresh(const std::string& org_id, const std::string& user_id, int64_t ttl_days) {

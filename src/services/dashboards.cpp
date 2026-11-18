@@ -9,6 +9,7 @@
 #include "services/reports.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::services {
 namespace {
@@ -17,10 +18,20 @@ bool valid_display(const std::string& d) {
     return d == "table" || d == "bar" || d == "metric" || d == "donut";
 }
 
-/// The principal a dashboard's reports run as.
+bool may_delegate(const security::Profile& p) {
+    return p.view_all_data || p.modify_all_data;
+}
+
+/// The principal a dashboard's reports run as: its running user, but only
+/// while the dashboard's owner may lend that user's access (so dashboards
+/// saved before this was checked, or whose owner has since lost the
+/// permission, run as the viewer).
 engine::Principal running_principal(const engine::Principal& viewer, const Dashboard& d) {
     if (d.running_user_id.empty() || d.running_user_id == viewer.user_id) return viewer;
-    std::shared_lock<std::shared_mutex> lock(viewer.org->mutex());
+    engine::OrgReadLock lock(*viewer.org);
+    const auth::User* owner = viewer.org->users.find(d.owner_id);
+    const security::Profile* owner_profile = owner ? viewer.org->profiles.find(owner->profile_id) : nullptr;
+    if (d.running_user_id != d.owner_id && (owner_profile == nullptr || !may_delegate(*owner_profile))) return viewer;
     const auth::User* u = viewer.org->users.find(d.running_user_id);
     if (u == nullptr || !u->active) throw errors::bad_request("INVALID_RUNNING_USER", "The running user is inactive");
     engine::Principal p;
@@ -89,7 +100,7 @@ void store_dashboards(engine::Org& org, const std::vector<Dashboard>& dashboards
     org.db.put_meta("dashboards", arr);
 }
 
-void validate_dashboard(const engine::Org& org, Dashboard* d) {
+void validate_dashboard(const engine::Org& org, const engine::Principal& creator, Dashboard* d) {
     if (str::trim(d->name).empty()) throw errors::invalid_field("name", "Dashboard name is required");
     if (d->components.empty() || d->components.size() > 20) {
         throw errors::invalid_field("components", "A dashboard has 1 to 20 components");
@@ -103,6 +114,9 @@ void validate_dashboard(const engine::Org& org, Dashboard* d) {
         if (c.title.empty()) c.title = c.report_id;
     }
     if (!d->running_user_id.empty()) {
+        if (d->running_user_id != creator.user_id && !may_delegate(creator.profile)) {
+            throw errors::forbidden("Setting another running user requires View All Data");
+        }
         const auth::User* u = org.users.find(d->running_user_id);
         if (u == nullptr || !u->active) throw errors::invalid_field("runningUserId", "No such active user");
     }
@@ -112,7 +126,7 @@ json::Value run_dashboard(const engine::Principal& viewer, const Dashboard& d) {
     const engine::Principal runner = running_principal(viewer, d);
     std::vector<ReportDef> reports;
     {
-        std::shared_lock<std::shared_mutex> lock(viewer.org->mutex());
+        engine::OrgReadLock lock(*viewer.org);
         reports = load_reports(*viewer.org);
     }
     json::Value comps = json::Value::array();

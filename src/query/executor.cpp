@@ -13,9 +13,11 @@
 #include "engine/records.hpp"
 #include "meta/codec.hpp"
 #include "model/errors.hpp"
+#include "util/crypto.hpp"
 #include "util/id.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::query {
 
@@ -30,14 +32,6 @@ char lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
-bool like_at(const char* s, const char* p) {
-    if (*p == '\0') return *s == '\0';
-    if (*p == '%') return like_at(s, p + 1) || (*s != '\0' && like_at(s + 1, p));
-    if (*s == '\0') return false;
-    if (*p == '\\' && p[1] != '\0') return lower(*s) == lower(p[1]) && like_at(s + 1, p + 2);
-    if (*p == '_' || lower(*s) == lower(*p)) return like_at(s + 1, p + 1);
-    return false;
-}
 
 bool is_text_like(FieldType t) {
     return meta::is_text_type(t) || t == FieldType::Id;
@@ -71,7 +65,46 @@ std::string condition_key(const Condition& c) {
 }  // namespace
 
 bool like_match(const std::string& text, const std::string& pattern) {
-    return like_at(text.c_str(), pattern.c_str());
+    // Iterative wildcard matching: remember the last '%' and, on a mismatch,
+    // let it absorb one more character. O(text x pattern) time, no
+    // recursion. (The recursive version backtracked exponentially on
+    // patterns like '%a%a%a%a%b', holding the org's lock for minutes.)
+    struct Token {
+        enum Kind { Literal, One, Many } kind;
+        char c;
+    };
+    std::vector<Token> toks;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '%') {
+            if (toks.empty() || toks.back().kind != Token::Many) toks.push_back({Token::Many, 0});
+        } else if (c == '_') {
+            toks.push_back({Token::One, 0});
+        } else if (c == '\\' && i + 1 < pattern.size()) {
+            toks.push_back({Token::Literal, lower(pattern[++i])});
+        } else {
+            toks.push_back({Token::Literal, lower(c)});
+        }
+    }
+    size_t s = 0, p = 0;
+    size_t star = std::string::npos, star_s = 0;
+    while (s < text.size()) {
+        if (p < toks.size() && toks[p].kind != Token::Many &&
+            (toks[p].kind == Token::One || toks[p].c == lower(text[s]))) {
+            ++s;
+            ++p;
+        } else if (p < toks.size() && toks[p].kind == Token::Many) {
+            star = p++;
+            star_s = s;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (p < toks.size() && toks[p].kind == Token::Many) ++p;
+    return p == toks.size();
 }
 
 // ---- QueryResult / CursorStore -------------------------------------------
@@ -86,24 +119,45 @@ json::Value QueryResult::to_json() const {
 }
 
 std::string CursorStore::open(const std::string& org_id, const std::string& user_id, std::deque<json::Value> rows,
-                              int64_t total, int64_t delivered) {
+                              int64_t total, int64_t delivered, int64_t now_ms) {
+    // Random rather than sequential so that locators can't be guessed; next()
+    // also checks that the caller is the user who ran the query.
+    const std::string id = "01g" + crypto::to_hex(crypto::random_bytes(16)) + "-" + std::to_string(delivered);
     std::lock_guard<std::mutex> lock(mu_);
-    const std::string id = "01g" + ids::encode_base62(next_id_++, 12) + "-" + std::to_string(delivered);
+    prune_locked(now_ms);
+    // Keep this user under the cap by dropping their least recently used.
+    while (true) {
+        auto oldest = cursors_.end();
+        size_t mine = 0;
+        for (auto it = cursors_.begin(); it != cursors_.end(); ++it) {
+            if (it->second.org_id != org_id || it->second.user_id != user_id) continue;
+            ++mine;
+            if (oldest == cursors_.end() || it->second.last_used < oldest->second.last_used) oldest = it;
+        }
+        if (mine < kMaxPerUser) break;
+        cursors_.erase(oldest);
+    }
     Cursor c;
     c.org_id = org_id;
     c.user_id = user_id;
     c.rows = std::move(rows);
     c.total = total;
     c.delivered = delivered;
-    c.created_at = timeutil::now_ms();
+    c.last_used = now_ms;
     cursors_.emplace(id, std::move(c));
     return id;
 }
 
-bool CursorStore::next(const std::string& cursor, int64_t batch_size, QueryResult* out) {
+bool CursorStore::next(const std::string& cursor, const std::string& org_id, const std::string& user_id,
+                       int64_t batch_size, QueryResult* out, int64_t now_ms) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = cursors_.find(cursor);
     if (it == cursors_.end()) return false;
+    if (it->second.org_id != org_id || it->second.user_id != user_id) return false;
+    if (now_ms - it->second.last_used > kIdleMs) {
+        cursors_.erase(it);
+        return false;
+    }
     Cursor c = std::move(it->second);
     cursors_.erase(it);
     QueryResult r;
@@ -121,10 +175,29 @@ bool CursorStore::next(const std::string& cursor, int64_t batch_size, QueryResul
         r.done = false;
         const std::string base = cursor.substr(0, cursor.find('-'));
         r.next_cursor = base + "-" + std::to_string(c.delivered);
+        c.last_used = now_ms;
         cursors_.emplace(r.next_cursor, std::move(c));
     }
     *out = std::move(r);
     return true;
+}
+
+size_t CursorStore::prune(int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return prune_locked(now_ms);
+}
+
+size_t CursorStore::prune_locked(int64_t now_ms) {
+    size_t dropped = 0;
+    for (auto it = cursors_.begin(); it != cursors_.end();) {
+        if (now_ms - it->second.last_used > kIdleMs) {
+            it = cursors_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
 }
 
 size_t CursorStore::open_cursors() const {
@@ -193,6 +266,12 @@ FieldValue Executor::value_of(const Record& r, const Resolved& rp) const {
         const meta::ObjectDef* parent_obj = nullptr;
         std::optional<Record> parent = engine::load_record(org_, v.as_string(), &parent_obj);
         if (!parent) return FieldValue::null();
+        // A parent the caller can't read is as good as absent: otherwise
+        // "SELECT Account.AnnualRevenue FROM Opportunity" reads any account
+        // through an opportunity the caller owns (and so does WHERE/ORDER BY).
+        if (parent_obj == nullptr || parent->is_deleted() || !access_.can_read(*parent_obj, *parent)) {
+            return FieldValue::null();
+        }
         chain.push_back(std::move(*parent));
         cur = &chain.back();
         if (rp.polymorphic && link == rp.lookups.back()) {
@@ -288,10 +367,13 @@ void Executor::bind_condition(const meta::ObjectDef& base, const Condition& c, b
                 throw errors::malformed_query("HAVING compares aggregates with numbers");
             }
         }
-        if (!c.field.parts.empty()) resolve(base, c.field, false);
+        if (!c.field.parts.empty()) resolve(base, c.field, true);
         return;
     }
-    const Resolved& rp = resolve(base, c.field, false);
+    // Filtering on a field is as good as reading it (LIKE 'a%', 'ab%', ...),
+    // so WHERE and HAVING get the same field-level security as SELECT: an
+    // unreadable field is reported as "No such column", like a missing one.
+    const Resolved& rp = resolve(base, c.field, true);
     if (c.kind == Condition::Kind::Like) {
         const FieldType t = rp.polymorphic ? FieldType::Text : rp.field->value_type();
         if (!is_text_like(t)) throw errors::malformed_query("LIKE can only be used with text fields");
@@ -369,7 +451,7 @@ bool Executor::eval(const meta::ObjectDef& base, const Condition& c, const Recor
         case Condition::Kind::Not: return !eval(base, c.children[0], r);
         default: break;
     }
-    const Resolved& rp = resolve(base, c.field, false);
+    const Resolved& rp = resolve(base, c.field, true);  // checked when bound
     const FieldValue lhs = value_of(r, rp);
     switch (c.kind) {
         case Condition::Kind::Compare: return compare(lhs, c.op, c.values[0], rp.field);
@@ -482,7 +564,7 @@ void Executor::sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& or
     std::vector<const Resolved*> keys;
     for (const OrderItem& o : order) {
         if (!o.aggregate.empty()) throw errors::malformed_query("ORDER BY an aggregate needs GROUP BY");
-        keys.push_back(&resolve(obj, o.path, false));
+        keys.push_back(&resolve(obj, o.path, true));  // sort order reveals values too
     }
     // Precompute sort keys so relationship lookups happen once per row.
     std::vector<std::pair<std::vector<FieldValue>, const Record*>> decorated;
@@ -586,7 +668,10 @@ json::Value Executor::build_row(const meta::ObjectDef& obj, const Record& r, con
             }
             const meta::ObjectDef* parent_obj = nullptr;
             std::optional<Record> parent = engine::load_record(org_, id.as_string(), &parent_obj);
-            if (!parent) {
+            // A parent the caller can't read is shown exactly like an empty
+            // lookup, so its existence isn't revealed either (value_of()
+            // applies the same rule to WHERE and ORDER BY).
+            if (!parent || parent_obj == nullptr || parent->is_deleted() || !access_.can_read(*parent_obj, *parent)) {
                 if (!node->contains(rel_name)) node->set(rel_name, json::Value());
                 missing = true;
                 break;
@@ -883,7 +968,9 @@ QueryResult Executor::run(const Query& q, const ExecOptions& options, CursorStor
 
     std::vector<const Record*> rows = filter(*obj, q, include_deleted);
     sort(*obj, q.order_by, &rows);
-    if (q.offset > 0) rows.erase(rows.begin(), rows.begin() + q.offset);
+    // Clamp: OFFSET past the end is an empty result, not an iterator past end().
+    if (q.offset > 0) rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(
+                                                                 std::min(rows.size(), static_cast<size_t>(q.offset))));
     if (q.limit >= 0 && static_cast<int64_t>(rows.size()) > q.limit) rows.resize(static_cast<size_t>(q.limit));
 
     QueryResult result;
@@ -908,7 +995,7 @@ QueryResult Executor::run(const Query& q, const ExecOptions& options, CursorStor
 QueryResult execute(const std::string& tql, const engine::Principal& who, const ExecOptions& options,
                     CursorStore* cursors) {
     const Query q = parse(tql);
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     Executor ex(*who.org, who);
     return ex.run(q, options, cursors);
 }

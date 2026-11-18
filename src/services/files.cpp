@@ -14,20 +14,37 @@ namespace fs = std::filesystem;
 
 namespace tcrm::services {
 
+namespace {
+
+/// A storage key is "<attachment id>/<sanitized name>". Anything that could
+/// leave the org's files directory is refused, including keys written by
+/// older versions whose sanitizer could be bypassed.
+bool safe_key(const std::string& key) {
+    if (key.empty() || key.find('\0') != std::string::npos) return false;
+    const fs::path p(key);
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+    for (const fs::path& part : p) {
+        if (part == ".." || part == ".") return false;
+    }
+    return key.find('\\') == std::string::npos;
+}
+
+}  // namespace
+
 std::string FileStore::sanitize(const std::string& name) {
-    std::string safe = str::replace_all(name, "../", "");
-    safe = str::replace_all(safe, "..\\", "");
-    if (!safe.empty() && (safe[0] == '/' || safe[0] == '\\')) safe.erase(0, 1);
+    // The result is used as a single path component, so it must not contain
+    // a separator at all. (Stripping "../" instead is bypassable: "....//"
+    // collapses to "../".)
     std::string out;
-    for (char c : safe) {
-        if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ||
-            static_cast<unsigned char>(c) < 0x20) {
+    for (char c : name) {
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|' || static_cast<unsigned char>(c) < 0x20) {
             out += '_';
         } else {
             out += c;
         }
     }
-    if (str::trim(out).empty()) out = "file";
+    if (str::trim(out).empty() || out == "." || out == "..") out = "file";
     return out;
 }
 
@@ -52,6 +69,7 @@ std::string FileStore::path_for(const std::string& org_id, const std::string& ke
 std::string FileStore::save(const std::string& org_id, const std::string& attachment_id, const std::string& file_name,
                             const std::string& bytes) {
     const std::string key = attachment_id + "/" + sanitize(file_name);
+    if (!safe_key(key)) throw errors::bad_request("INVALID_FILE_NAME", "Invalid attachment file name");
     if (root_.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         memory_[org_id + "/" + key] = bytes;
@@ -69,6 +87,7 @@ std::string FileStore::save(const std::string& org_id, const std::string& attach
 }
 
 bool FileStore::load(const std::string& org_id, const std::string& key, std::string* bytes) const {
+    if (!safe_key(key)) return false;
     if (root_.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = memory_.find(org_id + "/" + key);
@@ -85,6 +104,7 @@ bool FileStore::load(const std::string& org_id, const std::string& key, std::str
 }
 
 void FileStore::remove(const std::string& org_id, const std::string& key) {
+    if (!safe_key(key)) return;
     if (root_.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         memory_.erase(org_id + "/" + key);

@@ -118,11 +118,18 @@ Response Response::no_content() {
 
 std::string Response::serialize(bool omit_body) const {
     std::string out = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) + "\r\n";
+    // A CR or LF inside a header would end it and start another (a header
+    // or even a body the handler never meant to send); values such as file
+    // names and redirect targets come from users, so they're neutralised
+    // here for every header.
+    auto append_clean = [&out](const std::string& s) {
+        for (char c : s) out += (c == '\r' || c == '\n' || c == '\0') ? ' ' : c;
+    };
     for (const auto& [name, value] : headers.fields()) {
         if (str::iequals(name, "Content-Length") || str::iequals(name, "Connection")) continue;
-        out += name;
+        append_clean(name);
         out += ": ";
-        out += value;
+        append_clean(value);
         out += "\r\n";
     }
     if (!headers.has("Date")) {
@@ -152,6 +159,7 @@ const char* reason_phrase(int status) {
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 406: return "Not Acceptable";
+        case 408: return "Request Timeout";
         case 409: return "Conflict";
         case 410: return "Gone";
         case 411: return "Length Required";

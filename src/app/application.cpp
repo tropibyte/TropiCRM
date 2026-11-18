@@ -12,10 +12,58 @@
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "util/url.hpp"
+#include "engine/transaction.hpp"
 
 namespace fs = std::filesystem;
 
 namespace tcrm {
+namespace {
+
+constexpr const char* kRedacted = "[REDACTED]";
+
+/// Names of request parameters and JSON members whose values must never be
+/// logged: passwords, reset codes, tokens, API keys, webhook secrets.
+bool sensitive_name(std::string_view name) {
+    const std::string n = str::to_lower(name);
+    for (const char* part : {"password", "secret", "token", "apikey", "api_key", "authorization"}) {
+        if (n.find(part) != std::string::npos) return true;
+    }
+    return n == "code" || n == "key";
+}
+
+std::string redact_params(std::string_view encoded) {
+    std::vector<std::string> parts;
+    for (const auto& [k, v] : url::parse_query(encoded)) {
+        parts.push_back(url::percent_encode(k) + "=" + (sensitive_name(k) ? kRedacted : url::percent_encode(v)));
+    }
+    return str::join(parts, "&");
+}
+
+void redact_json(json::Value& v) {
+    if (v.is_object()) {
+        for (auto& [k, member] : v.as_object()) {
+            if (sensitive_name(k)) member = json::Value(kRedacted);
+            else redact_json(member);
+        }
+    } else if (v.is_array()) {
+        for (json::Value& item : v.as_array()) redact_json(item);
+    }
+}
+
+/// The request body as it may appear in the log: JSON and form bodies with
+/// secret values replaced, and nothing at all for other content (CSV
+/// uploads, attachments) or anything that doesn't parse.
+std::string loggable_body(const http::Request& req) {
+    const std::string ctype = str::to_lower(req.headers.get("Content-Type"));
+    if (ctype.find("application/x-www-form-urlencoded") != std::string::npos) return redact_params(req.body);
+    json::Value v;
+    if (!json::try_parse(req.body, &v)) return {};
+    redact_json(v);
+    return v.dump();
+}
+
+}  // namespace
 
 Application::Application(Config config) : config_(std::move(config)) {}
 
@@ -55,7 +103,19 @@ bool Application::init(std::string* error) {
     if (initialized_) return true;
     const std::string data_dir = config_.get("data.dir");
     const auto iterations = static_cast<uint32_t>(config_.get_int("auth.pbkdf2_iterations", 100000));
+    if (!data_dir.empty()) {
+        // One process per data directory: two (the server and
+        // tropicrm-admin, say) would both write the same log and snapshots.
+        std::error_code ec;
+        fs::create_directories(data_dir, ec);
+        std::string lock_error;
+        if (!data_lock_.acquire((fs::path(data_dir) / "tropicrm.lock").string(), &lock_error)) {
+            if (error) *error = "data directory " + data_dir + " is in use (" + lock_error + ")";
+            return false;
+        }
+    }
     registry_ = std::make_unique<engine::OrgRegistry>(data_dir, iterations);
+    registry_->set_sync_writes(config_.get_bool("data.sync_writes", true));
     if (!registry_->load(error)) return false;
 
     const std::string key = load_or_create_signing_key(error);
@@ -65,7 +125,8 @@ bool Application::init(std::string* error) {
     webhooks_ = std::make_unique<services::WebhookService>(
         static_cast<size_t>(config_.get_int("webhooks.workers", 2)),
         static_cast<int>(config_.get_int("webhooks.timeout_ms", 5000)),
-        static_cast<int>(config_.get_int("webhooks.max_attempts", 10)));
+        static_cast<int>(config_.get_int("webhooks.max_attempts", 10)),
+        config_.get_bool("webhooks.allow_private_networks", false));
     hooks_.add(&search_);
     hooks_.add(webhooks_.get());
     hooks_.add(&outbox_);
@@ -84,6 +145,7 @@ bool Application::init(std::string* error) {
     auth_ = std::make_unique<api::Authenticator>(*registry_, *tokens_, outbox_, auth_settings);
     const double per_minute = static_cast<double>(config_.get_int("limits.public_requests_per_minute", 30));
     public_limiter_ = std::make_unique<api::RateLimiter>(per_minute / 2, per_minute);
+    trusted_proxies_ = str::split_trimmed(config_.get("server.trusted_proxies"), ',');
 
     ctx_ = std::unique_ptr<api::ApiContext>(new api::ApiContext{*registry_, *records_, search_, *webhooks_, *bulk_,
                                                                 *files_, outbox_, cursors_, *tokens_, *auth_,
@@ -117,25 +179,38 @@ bool Application::init(std::string* error) {
 void Application::add_cors_headers(const http::Request& req, http::Response* resp) const {
     const std::string origin = req.headers.get("Origin");
     if (origin.empty()) return;
-    const std::vector<std::string> allowed = str::split_trimmed(config_.get("cors.allowed_origins"), ',');
-    bool ok = allowed.empty();
-    for (const std::string& a : allowed) {
-        if (a == "*" || str::iequals(a, origin)) ok = true;
+    // Only origins listed in cors.allowed_origins get credentialed access
+    // (the sid cookie). "*" lets any origin call the API with a bearer token
+    // or API key, but never with the user's cookie. An empty list -- the
+    // default -- allows no cross-origin access: reflecting every Origin with
+    // credentials would let any web page a user visits act as that user.
+    bool listed = false;
+    bool wildcard = false;
+    for (const std::string& a : str::split_trimmed(config_.get("cors.allowed_origins"), ',')) {
+        if (a == "*") wildcard = true;
+        else if (str::iequals(a, origin)) listed = true;
     }
-    if (!ok) return;
-    resp->headers.set("Access-Control-Allow-Origin", origin);
-    resp->headers.set("Access-Control-Allow-Credentials", "true");
-    resp->headers.set("Vary", "Origin");
+    if (listed) {
+        resp->headers.set("Access-Control-Allow-Origin", origin);
+        resp->headers.set("Access-Control-Allow-Credentials", "true");
+        resp->headers.set("Vary", "Origin");
+    } else if (wildcard) {
+        resp->headers.set("Access-Control-Allow-Origin", "*");
+    }
 }
 
 void Application::log_request(const http::Request& req, const http::Response& resp, int64_t elapsed_ms) const {
     if (!config_.get_bool("log.requests", true)) return;
     std::string who = "-";
     if (const auto* p = std::any_cast<engine::Principal>(&req.auth)) who = p->username;
-    log::info("http", req.request_id, " ", api::client_ip(req), " ", who, " ", req.method_text, " ", req.target, " ",
-              resp.status, " ", elapsed_ms, "ms");
+    // The query string can carry credentials (the token endpoint accepts
+    // them there), so it is logged with secret values redacted.
+    const std::string target = req.query_string.empty() ? req.path : req.path + "?" + redact_params(req.query_string);
+    log::info("http", req.request_id, " ", api::client_ip(req, trusted_proxies_), " ", who, " ", req.method_text, " ",
+              target, " ", resp.status, " ", elapsed_ms, "ms");
     if (resp.status >= 400 && !req.body.empty() && req.body.size() < 4096) {
-        log::info("http", req.request_id, " request body: ", req.body);
+        const std::string body = loggable_body(req);
+        if (!body.empty()) log::info("http", req.request_id, " request body: ", body);
     }
 }
 
@@ -157,7 +232,7 @@ http::Response Application::handle(http::Request& req) {
     if (str::istarts_with(req.path, "/services/oauth2/") || str::istarts_with(req.path, "/services/auth/") ||
         str::istarts_with(req.path, "/services/web2") || str::istarts_with(req.path, "/services/signup")) {
         int64_t retry_ms = 0;
-        if (!public_limiter_->allow(api::client_ip(req), started, &retry_ms)) {
+        if (!public_limiter_->allow(api::client_ip(req, trusted_proxies_), started, &retry_ms)) {
             resp = api::error_response(errors::limit_exceeded("Too many requests; slow down"));
             resp.headers.set("Retry-After", std::to_string(retry_ms / 1000 + 1));
             add_cors_headers(req, &resp);
@@ -212,6 +287,7 @@ bool Application::listen(std::string* error) {
     opts.limits.max_body_bytes = static_cast<size_t>(config_.get_int("server.max_body_bytes", 10 * 1024 * 1024));
     opts.limits.max_header_bytes = static_cast<size_t>(config_.get_int("server.max_header_bytes", 64 * 1024));
     opts.max_requests_per_connection = static_cast<size_t>(config_.get_int("server.keepalive_requests", 100));
+    opts.read_timeout_ms = static_cast<int>(config_.get_int("server.read_timeout_ms", 30000));
     server_ = std::make_unique<http::Server>(opts, [this](http::Request& req) { return handle(req); });
     return server_->start(error);
 }
@@ -225,6 +301,10 @@ void Application::run_maintenance() {
     const int64_t now = timeutil::now_ms();
     for (const auto& org : registry_->all()) records_->purge_expired(*org, now);
     public_limiter_->prune(now);
+    cursors_.prune(now);
+    bulk_->prune(now);
+    tokens_->prune(now);
+    auth_->prune(now);
 }
 
 void Application::maintenance_loop() {
@@ -255,7 +335,7 @@ void Application::shutdown() {
     if (webhooks_) webhooks_->stop();
     if (registry_ && initialized_) {
         for (const auto& org : registry_->all()) {
-            std::unique_lock<std::shared_mutex> lock(org->mutex());
+            engine::OrgWriteLock lock(*org);
             std::string err;
             if (org->db.persistent() && !org->db.snapshot(&err)) log::error("app", "final snapshot failed: ", err);
         }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -22,7 +23,7 @@ public:
 
     void set_level(Level level);
     Level level() const;
-    bool enabled(Level level) const { return level >= level_; }
+    bool enabled(Level level) const { return level >= level_.load(std::memory_order_relaxed); }
 
     /// Also append to a file. An empty path closes the file.
     bool set_file(const std::string& path);
@@ -34,7 +35,8 @@ private:
     Logger() = default;
 
     mutable std::mutex mu_;
-    Level level_ = Level::Info;
+    // Atomic: enabled() is checked on every log call without taking mu_.
+    std::atomic<Level> level_{Level::Info};
     bool to_stderr_ = true;
     std::ofstream file_;
 };

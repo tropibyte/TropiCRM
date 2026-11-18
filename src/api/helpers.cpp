@@ -9,6 +9,7 @@
 #include "util/id.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 
@@ -58,32 +59,56 @@ void require(bool allowed, const std::string& what) {
 
 void audit(ApiContext& ctx, const engine::Principal& who, const std::string& section, const std::string& action,
            const std::string& detail) {
-    ctx.audit.record(who.org->id(), who.user_id, who.username, section, action, detail);
+    // Inside a transaction, only once it commits: a rolled-back change didn't happen.
+    engine::after_commit([&ctx, org_id = who.org->id(), user_id = who.user_id, username = who.username, section, action,
+                          detail] { ctx.audit.record(org_id, user_id, username, section, action, detail); });
 }
 
 std::string new_config_id(engine::Org& org, const std::string& prefix) {
     return org.new_id(prefix);
 }
 
-http::Handler authed(ApiContext& ctx, http::Handler handler) {
-    return [&ctx, handler = std::move(handler)](http::Request& req) -> http::Response {
-        engine::Principal who = ctx.auth.authenticate(req);
+http::Handler authed(ApiContext& ctx, http::Handler handler, RequestTxn txn) {
+    return [&ctx, handler = std::move(handler), txn](http::Request& req) -> http::Response {
+        // A composite's subrequests carry the caller's principal: looking it
+        // up again (an API key scans every org) could lock another org
+        // inside the composite's transaction. Nothing from the client can set
+        // req.auth; only server code does.
+        const auto* given = std::any_cast<engine::Principal>(&req.auth);
+        engine::Principal who = given != nullptr ? *given : ctx.auth.authenticate(req);
         engine::Org& org = *who.org;
         if (!org.active()) throw errors::unauthorized("This organization has been disabled");
         if (!who.profile.api_enabled) throw ApiError(403, "API_DISABLED_FOR_ORG", "API is not enabled for this user");
 
-        // Daily API limit.
-        const int64_t today = timeutil::today_utc();
-        if (org.usage.day.load() != today) {
-            org.usage.day = today;
-            org.usage.calls = 0;
+        // Daily API limit: up to `limit` calls per UTC day. (This used to
+        // compute `limit - used` in unsigned arithmetic and refuse only when
+        // it was exactly 0, so one call was refused and then it wrapped and
+        // allowed everything.)
+        int64_t limit = 0;
+        {
+            engine::OrgReadLock lock(org);  // settings can be replaced concurrently
+            limit = org.settings.api_calls_per_day;
         }
-        const uint32_t limit = static_cast<uint32_t>(org.settings.api_calls_per_day);
-        const uint32_t used = org.usage.calls.fetch_add(1) + 1;
-        const uint32_t remaining = limit - used;
-        if (remaining == 0) throw errors::limit_exceeded("TotalRequests Limit exceeded.");
+        uint32_t used = 0;
+        if (!org.usage.try_count(timeutil::today_utc(), limit, &used)) {
+            throw errors::limit_exceeded("TotalRequests Limit exceeded.");
+        }
         req.auth = std::move(who);
-        http::Response resp = handler(req);
+        http::Response resp;
+        if (txn == RequestTxn::PerRequest && req.method != http::Method::Get && req.method != http::Method::Head) {
+            // All of the request or none of it: a failure at any step (a
+            // workflow action, the third record of a conversion, a setup
+            // change after the first) undoes everything the request did.
+            engine::AtomicScope scope(org, ctx.records.real_hooks());
+            resp = handler(req);
+            if (resp.status >= 400) {
+                scope.rollback();
+            } else {
+                scope.commit();
+            }
+        } else {
+            resp = handler(req);
+        }
         resp.headers.set("Sforce-Limit-Info", "api-usage=" + std::to_string(used) + "/" + std::to_string(limit));
         return resp;
     };

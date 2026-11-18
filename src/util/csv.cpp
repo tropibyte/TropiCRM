@@ -3,6 +3,8 @@
 
 #include "util/csv.hpp"
 
+#include "util/strutil.hpp"
+
 namespace tcrm::csv {
 
 bool Reader::next(std::vector<std::string>* row) {
@@ -86,6 +88,13 @@ std::string escape(std::string_view field, char delimiter) {
     }
     out += '"';
     return out;
+}
+
+std::string spreadsheet_safe(const std::string& cell) {
+    if (cell.empty() || std::string_view("=+-@\t\r").find(cell[0]) == std::string_view::npos) return cell;
+    double number = 0;
+    if (str::parse_double(cell, &number)) return cell;
+    return "'" + cell;
 }
 
 std::string format_row(const std::vector<std::string>& fields, char delimiter) {

@@ -137,6 +137,9 @@ Next steps:
 ## Admin CLI
 
 `tropicrm-admin` operates on a data directory while the server is stopped.
+Only one process can have a data directory open at a time (it holds
+`tropicrm.lock` there), so the CLI refuses to run while the server is using
+it.
 
 ```
 tropicrm-admin --data DIR <command> [arguments]

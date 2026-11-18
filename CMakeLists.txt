@@ -17,7 +17,7 @@ find_package(Threads REQUIRED)
 add_library(tropicrm_build_flags INTERFACE)
 target_compile_features(tropicrm_build_flags INTERFACE cxx_std_20)
 if(MSVC)
-    target_compile_options(tropicrm_build_flags INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
+    target_compile_options(tropicrm_build_flags INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor /EHsc)
     target_compile_definitions(tropicrm_build_flags INTERFACE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     if(TROPICRM_WARNINGS_AS_ERRORS)
         target_compile_options(tropicrm_build_flags INTERFACE /WX)
@@ -41,9 +41,11 @@ add_library(tropicrm_core STATIC
     src/util/config.cpp
     src/util/crypto.cpp
     src/util/csv.cpp
+    src/util/file_lock.cpp
     src/util/id.cpp
     src/util/log.cpp
     src/util/strutil.cpp
+    src/util/regex.cpp
     src/util/thread_pool.cpp
     src/util/time.cpp
     src/util/url.cpp
@@ -80,6 +82,7 @@ add_library(tropicrm_core STATIC
     src/engine/org.cpp
     src/engine/record_service.cpp
     src/engine/records.cpp
+    src/engine/transaction.cpp
     src/services/audit.cpp
     src/services/bulk.cpp
     src/services/dashboards.cpp

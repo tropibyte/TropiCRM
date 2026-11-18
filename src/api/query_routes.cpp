@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tropibyte, Inc.
 
+#include <algorithm>
 #include <map>
+#include <optional>
 
 #include "api/context.hpp"
+#include "engine/transaction.hpp"
 #include "util/strutil.hpp"
 
 namespace tcrm::api {
@@ -71,8 +74,9 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
     r.get("/services/data/v1/queryAll", authed(ctx, [run_query](http::Request& req) { return run_query(req, true); }));
 
     r.get("/services/data/v1/query/{cursor}", authed(ctx, [&ctx](http::Request& req) {
+              const engine::Principal& who = principal(req);
               query::QueryResult result;
-              if (!ctx.cursors.next(req.path_param("cursor"), batch_size(req), &result)) {
+              if (!ctx.cursors.next(req.path_param("cursor"), who.org->id(), who.user_id, batch_size(req), &result)) {
                   throw ApiError(400, "INVALID_QUERY_LOCATOR", "invalid query locator");
               }
               return json_response(200, result.to_json());
@@ -100,6 +104,23 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                    throw errors::bad_request("LIMIT_EXCEEDED", "A composite request can have at most 25 subrequests");
                }
                const bool all_or_none = body.get_bool("allOrNone");
+               const engine::Principal& who = principal(req);
+               // allOrNone: one transaction for every subrequest. It holds
+               // the org's exclusive lock throughout (nobody sees a partial
+               // result) and is rolled back -- records, configuration,
+               // workflow effects -- if any subrequest fails. Webhooks, email
+               // and search indexing happen only once it commits.
+               std::optional<engine::OrgTransaction> txn;
+               if (all_or_none) txn.emplace(*who.org, ctx.records.real_hooks());
+               auto halted = [] {
+                   json::Value err = json::Value::array();
+                   json::Value e = json::Value::object();
+                   e.set("errorCode", "PROCESSING_HALTED");
+                   e.set("message", "The transaction was rolled back since another operation in the same "
+                                    "transaction failed.");
+                   err.push_back(std::move(e));
+                   return err;
+               };
                std::map<std::string, json::Value> results;
                json::Value responses = json::Value::array();
                bool failed = false;
@@ -109,13 +130,7 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                    entry.set("referenceId", ref);
                    if (failed && all_or_none) {
                        entry.set("httpStatusCode", 400);
-                       json::Value err = json::Value::array();
-                       json::Value e = json::Value::object();
-                       e.set("errorCode", "PROCESSING_HALTED");
-                       e.set("message", "The transaction was rolled back since another operation in the same "
-                                        "transaction failed.");
-                       err.push_back(std::move(e));
-                       entry.set("body", std::move(err));
+                       entry.set("body", halted());
                        responses.push_back(std::move(entry));
                        continue;
                    }
@@ -134,6 +149,7 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                    inner.headers.set("Content-Type", "application/json");
                    inner.remote_addr = req.remote_addr;
                    inner.request_id = req.request_id + "." + ref;
+                   inner.auth = who;  // authed() uses it rather than authenticating again
 
                    http::Response resp;
                    try {
@@ -142,9 +158,25 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                        if (inner.path.rfind("/services/data/", 0) != 0) {
                            throw errors::bad_request("INVALID_INPUT", "Only data API resources are allowed in composite");
                        }
+                       // A composite inside a composite multiplies the work of
+                       // one request by 25 per level.
+                       if (str::istarts_with(inner.path, "/services/data/v1/composite")) {
+                           throw errors::bad_request("INVALID_INPUT", "Composite requests can't be nested");
+                       }
+                       // Bulk jobs are processed in the background after the
+                       // request, so they can't be part of its transaction.
+                       if (all_or_none && str::istarts_with(inner.path, "/services/data/v1/jobs/")) {
+                           throw errors::bad_request("INVALID_INPUT", "Bulk jobs can't be used in an allOrNone composite");
+                       }
                        resp = (*m.handler)(inner);
                    } catch (const ApiError& e) {
                        resp = error_response(e);
+                   } catch (const json::ParseError& e) {
+                       resp = error_response(errors::bad_request("JSON_PARSER_ERROR", e.what()));
+                   } catch (const json::TypeError& e) {
+                       resp = error_response(errors::bad_request("JSON_PARSER_ERROR", e.what()));
+                   } catch (const std::exception& e) {
+                       resp = error_response(errors::internal(std::string("An unexpected error occurred: ") + e.what()));
                    }
                    json::Value rbody;
                    if (!resp.body.empty()) json::try_parse(resp.body, &rbody);
@@ -154,10 +186,28 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                    if (!ref.empty()) results[ref] = rbody;
                    responses.push_back(std::move(entry));
                }
+               if (txn) {
+                   if (failed) {
+                       txn->rollback();
+                       // What the earlier subrequests did was undone: report
+                       // them as halted, not with results that no longer exist.
+                       for (json::Value& entry : responses.as_array()) {
+                           if (entry.get_int("httpStatusCode") < 400) {
+                               entry.set("httpStatusCode", 400);
+                               entry.set("body", halted());
+                           }
+                       }
+                   } else {
+                       txn->commit();
+                   }
+               }
                json::Value out = json::Value::object();
                out.set("compositeResponse", std::move(responses));
                return json_response(200, out);
-           }));
+           },
+           // Manages its own transaction: one for an allOrNone composite;
+           // otherwise each write subrequest gets its own (from authed()).
+           RequestTxn::Manual));
 }
 
 }  // namespace tcrm::api

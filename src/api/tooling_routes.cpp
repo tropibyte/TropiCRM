@@ -10,6 +10,7 @@
 #include "formula/formula.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -34,7 +35,7 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
     r.get(path, authed(ctx, [member, to_json](http::Request& req) {
               const engine::Principal& who = principal(req);
               require_customize(who);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const Rule& rule : who.org->automation.*member) records.push_back(to_json(rule));
               json::Value v = json::Value::object();
@@ -46,7 +47,7 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
                require_customize(who);
                Rule rule = from_json(body_object(req));
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                validate(org, &rule);
                rule.id = new_config_id(org, prefix);
                (org.automation.*member).push_back(rule);
@@ -57,7 +58,7 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
               const engine::Principal& who = principal(req);
               require_customize(who);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               auto& rules = org.automation.*member;
               const size_t before = rules.size();
               rules.erase(std::remove_if(rules.begin(), rules.end(),
@@ -83,7 +84,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     r.get(base + "/objects", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               require(who.profile.view_setup || who.profile.customize_application, "view setup");
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const meta::ObjectDef* o : who.org->schema.objects()) {
                   json::Value v = json::Value::object();
@@ -106,15 +107,19 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                const engine::Principal& who = principal(req);
                require_customize(who);
                const json::Value body = body_object(req);
-               engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
-               const meta::ObjectDef& obj =
-                   org.schema.create_custom_object(body.get_string("name"), body.get_string("label"),
-                                                   body.get_string("pluralLabel"), body.get_string("description"));
+               // Validated before the object is created: failing afterwards left
+               // the new object in the in-memory schema without saving it (a
+               // rollback restores only what was saved), where the next schema
+               // change would have saved it.
                security::OrgDefault def = security::OrgDefault::Private;
                if (body.contains("sharingModel") && !security::parse_org_default(body.get_string("sharingModel"), &def)) {
                    throw errors::invalid_field("sharingModel", "Unknown sharing model");
                }
+               engine::Org& org = *who.org;
+               engine::OrgWriteLock lock(org);
+               const meta::ObjectDef& obj =
+                   org.schema.create_custom_object(body.get_string("name"), body.get_string("label"),
+                                                   body.get_string("pluralLabel"), body.get_string("description"));
                org.sharing.defaults[obj.name] = def;
                storage::Table& t = org.db.table(obj.name);
                for (const meta::FieldDef& f : obj.fields) {
@@ -138,7 +143,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                if (f.type == meta::FieldType::Formula) check_formula(f.formula, "formula");
                if (!f.default_value.empty()) check_formula(f.default_value, "defaultValue");
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                const meta::FieldDef& added = org.schema.add_custom_field(req.path_param("object"), std::move(f));
                const meta::ObjectDef* obj = org.schema.object(req.path_param("object"));
                if (added.indexed || added.unique || added.external_id) {
@@ -172,7 +177,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 const json::Value body = body_object(req);
                 if (body.contains("defaultValue")) check_formula(body.get_string("defaultValue"), "defaultValue");
                 engine::Org& org = *who.org;
-                std::unique_lock<std::shared_mutex> lock(org.mutex());
+                engine::OrgWriteLock lock(org);
                 const meta::ObjectDef& obj = require_object(org, req.path_param("object"));
                 const meta::FieldDef& f = org.schema.update_field(obj.name, req.path_param("field"), body);
                 if (f.indexed || f.unique || f.external_id) {
@@ -191,7 +196,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
               const engine::Principal& who = principal(req);
               require_customize(who);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               const meta::ObjectDef& obj = require_object(org, req.path_param("object"));
               const meta::FieldDef* f = obj.field(req.path_param("field"));
               if (f == nullptr) throw errors::not_found();
@@ -252,7 +257,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
               const engine::Principal& who = principal(req);
               require(who.profile.view_setup || who.profile.customize_application || who.profile.manage_users,
                       "view profiles");
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value out = json::Value::object();
               out.set("records", who.org->profiles.to_json());
               return json_response(200, out);
@@ -263,7 +268,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 require_customize(who);
                 const json::Value body = body_object(req);
                 engine::Org& org = *who.org;
-                std::unique_lock<std::shared_mutex> lock(org.mutex());
+                engine::OrgWriteLock lock(org);
                 const security::Profile* existing = org.profiles.find(req.path_param("id"));
                 if (existing == nullptr) throw errors::not_found();
                 json::Value merged = existing->to_json();
@@ -292,7 +297,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                require_customize(who);
                const json::Value body = body_object(req);
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                const security::Profile* source = org.profiles.find_by_name(body.get_string("cloneFrom", "Standard User"));
                if (source == nullptr) throw errors::invalid_field("cloneFrom", "No such profile");
                security::Profile p = *source;
@@ -310,7 +315,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     // Roles.
     r.get(base + "/roles", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value out = json::Value::object();
               out.set("records", who.org->roles.to_json());
               return json_response(200, out);
@@ -321,7 +326,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                require(who.profile.manage_users || who.profile.customize_application, "manage roles");
                const json::Value body = body_object(req);
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                security::Role role;
                role.id = new_config_id(org, "00E");
                role.name = body.get_string("name");
@@ -342,7 +347,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 require(who.profile.manage_users || who.profile.customize_application, "manage roles");
                 const json::Value body = body_object(req);
                 engine::Org& org = *who.org;
-                std::unique_lock<std::shared_mutex> lock(org.mutex());
+                engine::OrgWriteLock lock(org);
                 const security::Role* existing = org.roles.find(req.path_param("id"));
                 if (existing == nullptr) throw errors::not_found();
                 security::Role role = *existing;
@@ -357,7 +362,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
               const engine::Principal& who = principal(req);
               require(who.profile.manage_users || who.profile.customize_application, "manage roles");
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               for (const auth::User& u : org.users.all()) {
                   if (u.role_id == req.path_param("id")) {
                       throw errors::bad_request("DELETE_FAILED", "Users are still assigned to this role");
@@ -372,7 +377,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     r.get(base + "/sharing", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               require(who.profile.view_setup || who.profile.customize_application, "view sharing settings");
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               return json_response(200, who.org->sharing.to_json());
           }));
 
@@ -381,7 +386,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
               require_customize(who);
               const json::Value body = body_object(req);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               security::SharingModel model = security::SharingModel::from_json(body);
               for (security::SharingRule& rule : model.rules) {
                   const meta::ObjectDef& obj = require_object(org, rule.object);
@@ -402,7 +407,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     r.get(base + "/settings", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               require(who.profile.view_setup || who.profile.customize_application, "view settings");
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value v = who.org->settings.to_json();
               v.set("orgId", who.org->id());
               v.set("name", who.org->name());
@@ -414,7 +419,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 require_customize(who);
                 const json::Value body = body_object(req);
                 engine::Org& org = *who.org;
-                std::unique_lock<std::shared_mutex> lock(org.mutex());
+                engine::OrgWriteLock lock(org);
                 json::Value merged = org.settings.to_json();
                 for (const auto& [k, v] : body.as_object()) merged.set(k, v);
                 engine::OrgSettings updated = engine::OrgSettings::from_json(merged);
@@ -422,11 +427,17 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 if (!timeutil::TimeZone::lookup(updated.timezone, &tz)) {
                     throw errors::invalid_field("timezone", "Unknown time zone " + updated.timezone);
                 }
-                if (updated.hours.start_minute < 0 || updated.hours.end_minute > 24 * 60) {
-                    throw errors::invalid_field("businessHours", "Business hours must fall within one day");
+                if (updated.hours.start_minute < 0 || updated.hours.end_minute > 24 * 60 ||
+                    updated.hours.start_minute >= updated.hours.end_minute) {
+                    throw errors::invalid_field("businessHours", "Business hours must be a non-empty span within one day");
+                }
+                if ((updated.hours.workdays & 0x7Fu) == 0) {
+                    throw errors::invalid_field("businessHours", "Business hours need at least one working day");
                 }
                 for (const auto& [code, rate] : updated.currency_rates) {
-                    if (rate <= 0) throw errors::invalid_field("currencyRates", "Rates must be positive: " + code);
+                    if (!(rate >= 1e-9 && rate <= 1e9)) {
+                        throw errors::invalid_field("currencyRates", "Rates must be between 1e-9 and 1e9: " + code);
+                    }
                 }
                 org.settings = updated;
                 org.save_settings();

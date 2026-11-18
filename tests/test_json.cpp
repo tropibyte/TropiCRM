@@ -53,6 +53,33 @@ TEST(json, rejects_malformed_documents) {
     }
 }
 
+TEST(json, nesting_limit) {
+    auto nested_arrays = [](size_t depth) { return std::string(depth, '[') + std::string(depth, ']'); };
+    auto nested_objects = [](size_t depth) {
+        std::string s;
+        for (size_t i = 0; i < depth; ++i) s += "{\"a\":";
+        s += "1";
+        s += std::string(depth, '}');
+        return s;
+    };
+    Value v;
+    std::string err;
+    CHECK(json::try_parse(nested_arrays(json::kMaxDepth), &v, &err));
+    CHECK(json::try_parse(nested_objects(json::kMaxDepth), &v, &err));
+    CHECK(!json::try_parse(nested_arrays(json::kMaxDepth + 1), &v, &err));
+    CHECK(err.find("nesting") != std::string::npos);
+    CHECK(!json::try_parse(nested_objects(json::kMaxDepth + 1), &v, &err));
+    // Far deeper than the stack could take: rejected, not a crash.
+    CHECK(!json::try_parse(std::string(1000000, '['), &v, &err));
+    CHECK(!json::try_parse("[{\"a\":" + nested_arrays(json::kMaxDepth) + "}]", &v, &err));
+    // Depth is nesting, not size: long flat documents are fine.
+    std::string wide = "[";
+    for (int i = 0; i < 100000; ++i) wide += (i ? ",[1]" : "[1]");
+    wide += "]";
+    REQUIRE(json::try_parse(wide, &v, &err));
+    CHECK_EQ(v.size(), size_t{100000});
+}
+
 TEST(json, dump_round_trips) {
     const std::string text = R"({"name":"Acme","n":3,"x":2.5,"ok":true,"none":null,"list":[1,"two",[3]],"obj":{"k":"v"}})";
     const Value v = json::parse(text);

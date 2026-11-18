@@ -47,6 +47,11 @@ The parser handles request lines, headers (limited to
 `server.max_header_bytes`), `Content-Length` and chunked bodies (limited to
 `server.max_body_bytes`). `socket.hpp` hides the POSIX/Winsock differences.
 
+A worker waiting for request bytes polls the socket in 200 ms slices and
+checks whether the server is stopping in between; `stop()` also shuts open
+connections down, which wakes a blocked `recv()` on Linux but not on
+Windows. Either way `stop()` doesn't wait for idle keep-alive clients.
+
 `http::Router` matches the method and path against patterns registered at
 startup. `{name}` captures one segment and `{*name}` captures the rest. A
 path that matches with the wrong method yields `405`.
@@ -63,7 +68,9 @@ what the tests call directly (no sockets). `handle()`:
 1. Answers CORS preflight requests and adds CORS headers.
 2. Applies the per-address rate limit to unauthenticated endpoints
    (`/services/oauth2/`, `/services/auth/`, `/services/web2*`,
-   `/services/signup`).
+   `/services/signup`). The address is the connection's peer, or the
+   `X-Forwarded-For` client when the peer is listed in
+   `server.trusted_proxies`.
 3. Routes the request and converts any `ApiError` into the JSON error
    format; unexpected exceptions become `500`.
 4. Records metrics and an access-log line.
@@ -82,7 +89,13 @@ need a user are wrapped in `authed()`, which:
   their org, profile and role) through the `Authenticator`;
 * rejects inactive users, suspended orgs and profiles without API access;
 * counts the call against the org's daily allowance and sets
-  `Sforce-Limit-Info`.
+  `Sforce-Limit-Info`;
+* runs a write request (any method but GET and HEAD) as one transaction on
+  the caller's org, so that it either happens completely or not at all (see
+  [Transactions](#transactions-srcenginetransaction)). A handler that only
+  reads (running a report or dashboard, rendering an email template) or
+  that manages transactions itself (composite, bulk jobs) opts out with
+  `RequestTxn::Manual`.
 
 Handlers stay thin: validate input, call the engine or a service, and turn
 the result into JSON. `helpers.cpp` holds the shared pieces (error
@@ -112,7 +125,170 @@ take it shared; anything that changes the org takes it exclusively. Orgs
 never lock each other, so tenants don't contend. Services with their own
 state (search indexes, cursors, webhooks, bulk jobs) have their own
 mutexes, and must not be called while holding them if they might call back
-into an org.
+into an org. The next section lists every lock and the order they nest in.
+
+## Which lock protects what
+
+Every piece of state shared between threads is either immutable after
+startup, guarded by exactly one mutex, or atomic. This section is the
+reference; a change that adds shared state should add a row here.
+
+### Threads
+
+| Thread | Runs |
+| --- | --- |
+| HTTP accept thread | `Server::accept_loop` |
+| HTTP workers (`server.workers`) | `Server::serve`: one connection at a time, every request handler |
+| Webhook workers (`webhooks.workers`) | `WebhookService::run` |
+| Bulk workers (2) | `BulkService::run` and `process` |
+| Maintenance thread | `Application::maintenance_loop`, once a minute |
+| Main thread | startup, shutdown, and the signal flag in `main.cpp` |
+
+### Mutexes
+
+| Lock | Guards | Notes |
+| --- | --- | --- |
+| `Org::mu_` (`std::shared_mutex`, via `Org::mutex()`) | Everything in the `Org` except the atomics below: `schema`, `db` (the `Database`, its tables, indexes, metadata and `Wal`), `users`, `profiles`, `roles`, `sharing`, `settings`, `automation`, `autonumbers`, `assignment_cursor`, the org name, `schema_version()`. | Shared to read, exclusive to change anything, including changes made on a read path (login updates `last_login_at`, an API key its `last_used_at`). Always taken through `OrgReadLock`/`OrgWriteLock` (`engine/transaction.hpp`), never `mutex()` directly, so that code also works inside a transaction (below). `RecordHooks` are always called with it held. Pointers and references into org data (`FieldDef*`, `Record*`) are only valid while it is held. |
+| `OrgRegistry::mu_` | `orgs_`, `usernames_` (username → org), `next_pod_`. | `reserve_username` checks and claims in one step. |
+| `TokenService::mu_` | `revoked_`, `refresh_`. | The signing key and TTL are immutable. |
+| `Authenticator::mu_` | `failures_` (failed-login counts and lockouts). | Settings are immutable. |
+| `RateLimiter::mu_` | `buckets_`. | |
+| `SearchService::mu_` | `indexes_` (every org's inverted index). | |
+| `WebhookService::mu_` + `cv_` | `queue_`, `log_`, `stopping_`, `workers_`. | Released during network delivery. |
+| `BulkService::mu_` + `cv_` | `jobs_`, `queue_`, `stopping_`, `next_id_`, `workers_`, and each `BulkJob`'s results (`completed_at`, `processed`, `failed`, `error`, `headers`, `success_rows`, `failed_rows`). | A job's description is fixed at creation. Its `data` changes only under `mu_` while the job is Open; once queued, only the worker touches it (reading, then freeing it). Jobs are `shared_ptr`s so a worker keeps its job alive if it is deleted. |
+| `CursorStore::mu_` | `cursors_`. | |
+| `Outbox::mu_` | `messages_` (a bounded queue per org). | |
+| `AuditTrail::mu_` | `entries_`. | |
+| `RecentItems::mu_` | `items_`. | |
+| `FileStore::mu_` | The in-memory file map (no data directory). | Files on disk have unique paths per attachment. |
+| `LruCache::mu_` | The cache's list, map and hit counters. | Instances: the describe cache and `FormulaCache`. |
+| `ThreadPool::mu_` + `cv_` | `queue_`, `stopping_`, `active_`. | Tasks run without it. |
+| `Server::connections_mu_` | `open_connections_`. | `stop()` shuts these sockets down under it. |
+| `Logger::mu_` | The stderr flag and log file, and serializes writes. | |
+| `Application::maintenance_mu_` + `maintenance_cv_` | `stopping_`. | Maintenance itself runs without it. |
+
+Every condition variable's predicate is changed only with its mutex held;
+otherwise a waiter can miss the wakeup.
+
+### Atomics
+
+| Atomic | Holds | Why it isn't under a lock |
+| --- | --- | --- |
+| `Org::active_` | Whether the org is enabled. | Checked before the org lock is taken (logins, web forms, `authed()`). Written under the exclusive lock. |
+| `ApiUsage::state_` (`Org::usage`) | Today's API call count and its day, in one word. | Counted on every request; compare-and-swap makes the day rollover and the increment one step. |
+| `ids::Generator::next_` (`Org::ids`, the registry's org ids) | The next id sequence number. | Ids are handed out under shared locks too. |
+| `BulkJob::state` | The job's state. | The worker checks for an abort between rows. Transitions that must not race (finishing vs. aborting) happen under `BulkService::mu_`. |
+| `Server::running_` | Whether the server accepts and serves. | Polled by the accept thread and every connection. |
+| `Server::requests_`, `connections_`, `next_request_id_`; `api::Metrics` counters | Counters. | |
+| `Logger::level_` | The log level. | `enabled()` runs on every log call. |
+| `g_stop` (`main.cpp`) | Shutdown requested. | Set from a signal handler. |
+
+### Not shared
+
+- **Immutable after `Application::init`:** `Config`, the router's routes, `ApiContext`, `AuthSettings`, server options and trusted proxies, service settings, `Org::id()`/`pod()`/`created_at()`.
+- **Per request or per call:** `Request`, `Response`, `Principal` (it holds a *copy* of the profile), `AccessChecker`, `query::Executor`, formula contexts.
+- **Per thread:** `t_workflow_depth` (workflow recursion depth), the current `OrgTransaction`, the orgs locked outside a transaction (`t_plain_locks`, for the self-deadlock check), and the `std::random_device` in `crypto.cpp`.
+- **Per process:** `Application` holds `tropicrm.lock` in the data directory (`FileLock`), so a second process, such as `tropicrm-admin`, can't open the same files.
+- **Thread-safe by construction:** function-local statics (`Logger::instance()`, `FormulaCache::instance()`), constant tables. Time-zone math uses `timeutil::TimeZone`; nothing calls `localtime`/`gmtime`, which share a process-wide buffer, and error texts come from `str::errno_text`, not `strerror`.
+
+### Lock order
+
+Locks are taken outer to inner, never the other way round:
+
+1. **At most one `Org::mu_` at a time.** Code that visits several orgs (API-key lookup, snapshots, the recycle-bin purge, `/metrics`, search rebuilds) locks them one after another. A transaction holds its org's lock throughout, so inside one, `OrgReadLock`/`OrgWriteLock` on that org are no-ops, and on any other org they throw instead of risking a deadlock. That's why a composite's subrequests reuse the caller's principal instead of authenticating again (an API-key lookup locks every org).
+2. **`Org::mu_` can be held while taking:** `OrgRegistry::mu_` (creating a user), `TokenService::mu_` (issuing or revoking tokens), `SearchService::mu_`, `WebhookService::mu_` and `Outbox::mu_` (through `RecordHooks`), `AuditTrail::mu_`, `CursorStore::mu_` (a query opening a cursor) and `LruCache::mu_` (describe and formula caches).
+3. **No other nesting among service locks.** While holding any lock from step 2, or `Authenticator::mu_`, `BulkService::mu_`, `RateLimiter::mu_`, `RecentItems::mu_`, `FileStore::mu_`, `ThreadPool::mu_`, `Server::connections_mu_` or `Application::maintenance_mu_`, code takes no other lock except `Logger::mu_`. In particular it never takes an org lock or calls into `RecordService` while holding one of these: `BulkService` releases its lock before every record operation, and the webhook worker before every delivery.
+4. **`Logger::mu_` is innermost.** Anything may log while holding its own lock; the logger takes no other lock.
+
+Network I/O, password hashing and other slow work happen with no lock
+held, or with an org lock held as briefly as possible: every request to
+that org waits behind an exclusive lock. Password logins copy the stored
+hash under the shared lock, run PBKDF2 unlocked, and take the exclusive
+lock only to record the login (rechecking that the password didn't change
+meanwhile). API-key lookups search with shared locks. Setting a password
+(creating a user, changing or resetting a password) still hashes under the
+exclusive lock; those are rare, authenticated operations.
+
+## Transactions (`src/engine/transaction.*`)
+
+Every change to an org's data is atomic: it happens completely or leaves no
+trace. Three layers use the same machinery:
+
+- **Write requests.** `authed()` runs each write request in an
+  `AtomicScope` on the caller's org. If the handler throws or returns an
+  error status, everything the request did is undone -- a record saved
+  before its workflow failed, the account and contact of a lead conversion
+  whose opportunity failed, an approval marked approved whose outcome
+  couldn't be applied -- and none of its webhooks, email or audit entries
+  happen. Web forms and the platform admin's org changes do the same
+  explicitly.
+- **Engine operations.** `RecordService::create`/`update`/`upsert`/`remove`/
+  `undelete`/`purge`, lead conversion, merges, ownership transfer and
+  approvals each open an `AtomicScope` too, so they are atomic for every
+  caller: a bulk job row, the admin CLI's import, the maintenance thread.
+  The building blocks (`create_locked`...) put a `SavepointGuard` around
+  themselves, so callers that catch a failure and carry on (ownership
+  transfer skipping a record it can't move) keep a clean state.
+- **Composites.** An `allOrNone` composite is one `OrgTransaction` around
+  all of its subrequests; without `allOrNone`, each write subrequest is its
+  own transaction.
+
+An `AtomicScope` starts an `OrgTransaction` when the thread has none, and
+otherwise marks a **savepoint** in the current one: failing undoes only
+what happened since, so a caller can handle the error and continue, while
+success leaves the work to the enclosing transaction (which may still roll
+it back). Scopes nest freely.
+
+- **Isolation.** The transaction takes the org's exclusive lock for its
+  whole life, so no other request sees a partial result. It becomes the
+  thread's current transaction; `OrgReadLock`s and `OrgWriteLock`s on its
+  org then lock nothing, so ordinary code runs unchanged inside one. The
+  cost: a write request holds the exclusive lock for all of its handler,
+  including work that used to run under the shared lock (building a new
+  record's defaults, writing an attachment body to disk). Reads (GET) are
+  unaffected.
+- **Undo.** `Database::begin()` starts recording a before-image of every
+  record and metadata entry changed, in order. `rollback()` puts them
+  back without logging anything; `rollback_to(savepoint)` puts back only
+  those after the savepoint, and logs the restoring changes (the undone
+  ones are already in the log). If metadata changed, `Org::reload_config()`
+  rebuilds just the affected parts of the in-memory configuration -- schema
+  (bumping `schema_version` so cached describes are dropped), users,
+  profiles, roles, sharing, settings, automation, auto-number counters. A
+  failed save usually changed only the counters, so this stays cheap. (A
+  full `load_config()` also visits every record to seed the id generator.)
+- **In-memory configuration.** Only what was saved can be rolled back: a
+  handler must validate its input before changing `org.schema`,
+  `org.settings` and the like, never change them and then fail.
+- **Durability.** The changes are logged between `txn begin` and
+  `txn commit`/`txn abort` markers, written lazily: a transaction that
+  changes nothing (a failed validation, a request that only read) leaves
+  nothing in the log. Only the commit marker is forced to disk, which also
+  covers everything before it, so a write request costs one forced write
+  however many records it touches. Replay applies a transaction's entries
+  only when it reaches the commit marker, so after a crash an unfinished
+  transaction is simply absent. (The abort marker isn't forced: if it is
+  lost, replay discards the transaction anyway.) Snapshots can't run
+  during a transaction: they need the lock it holds.
+- **Effects outside the org.** While a transaction is current,
+  `RecordService::hooks()` returns a queue. Saves, deletes, webhooks and
+  email are delivered to the real hooks (search index, webhook service,
+  outbox) only on commit, still under the lock, and dropped on rollback.
+  Other effects use `after_commit()` (audit entries, reset emails, token
+  revocations, webhook test deliveries) or `undo_on_rollback()` for things
+  that must happen at once (a username claimed in the registry, an
+  attachment body written to disk).
+- **Limits.** A transaction covers one org; nesting happens through
+  savepoints. Bulk jobs are processed in the background after the request,
+  so they can't be part of one; an `allOrNone` composite refuses them, and
+  each row of a job is a transaction of its own. Record ids, the daily API
+  count, assignment-rule rotation and recently viewed items aren't rolled
+  back. Failed logins deliberately aren't transactional: the failure count
+  must stick.
+- **Self-deadlock check.** The org mutex isn't recursive. A thread that
+  holds an org through `OrgReadLock`/`OrgWriteLock` outside a transaction
+  and tries to lock it again (or start an `AtomicScope` on it) gets a
+  `std::logic_error` instead of hanging.
 
 ## Metadata (`src/meta`)
 
@@ -146,7 +322,10 @@ walking it.
 ## The save pipeline (`src/engine/record_service.*`)
 
 All writes — REST, composite, bulk, lead conversion, merge, workflow field
-updates — go through `RecordService`, under the org's exclusive lock:
+updates — go through `RecordService`, under the org's exclusive lock. Each
+save is atomic, everything from step 9 on included: if a roll-up or a
+workflow action fails, the record, its history, the tasks the workflow
+created and the events it queued are all undone.
 
 1. **Resolve** the object and check object permissions.
 2. **Apply fields** from the request: field-level security, read-only
@@ -212,8 +391,14 @@ The write-ahead log is append-only. Each line is
 and the JSON is either a record (`put`), a delete marker or a metadata
 entry (`schema`, `users`, `sharing`, `settings`, `automation`, …). On
 startup the database loads the snapshot and replays the log, verifying
-every line's checksum and length. A snapshot writes the whole state to
-`snapshot.jsonl` and truncates the log.
+every line's checksum and length. With `data.sync_writes` on (the
+default) each append is forced to disk before the write returns, so
+acknowledged changes survive power loss. Transactions add `txn`
+begin/commit/abort markers, and force the log to disk once, at commit (see
+[Transactions](#transactions-srcenginetransaction)). A snapshot writes the whole state
+to `snapshot.jsonl.tmp`, forces it to disk, renames it over
+`snapshot.jsonl` and only then truncates the log, so a crash at any point
+leaves a complete snapshot and log.
 
 `Table` keeps records in memory, keyed by ID, with optional unique and
 secondary indexes on individual fields. The whole working set lives in
@@ -256,10 +441,34 @@ in-memory storage and drives it through `handle()`, and `Fixture`, which
 signs up an org and logs in its administrator. Test logins are built at run
 time so the sources contain no real addresses.
 
+`test_stress.cpp` (suite `stress`) starts a real server on a local port and
+runs many HTTP clients in several orgs at once: admins and standard users
+creating, updating, deleting, querying with cursors, searching, upserting,
+running composites and bulk jobs, while another thread changes each org's
+configuration and runs maintenance. It checks for server errors, for records
+leaking between orgs or past sharing, and that every org's data adds up
+afterwards. Run it under ThreadSanitizer (`TROPICRM_TSAN=ON`) to check the
+locking; `TROPICRM_STRESS_SCALE=N` multiplies the load. Some of its
+composites are transactions that roll back, so the final counts also check
+that rollbacks leave nothing behind.
+
+`test_transactions.cpp` (suite `transactions`) covers `allOrNone`
+composites: what a rollback undoes and what a commit delivers, isolation
+from concurrent readers, and crash recovery.
+
+`test_atomic_requests.cpp` (suite `atomic_requests`) covers single requests:
+a save whose workflow fails, a lead conversion or approval that fails
+half-way, a setup change, web forms, bulk rows and non-`allOrNone`
+composite subrequests, plus database savepoints and nested scopes.
+
 ## Portability
 
 The code targets C++20 with no compiler extensions. Platform differences are
 confined to `http/socket.*` (POSIX sockets vs Winsock). Calendar math uses
 Howard Hinnant's civil-date algorithms rather than the C library, so it
 doesn't depend on the server's time zone. Builds are warning-clean with GCC
-and Clang at `-Wall -Wextra -Wpedantic` and with MSVC at `/W4`.
+and Clang at `-Wall -Wextra -Wpedantic` and with MSVC at `/W4`. MSVC builds
+use the standards-conforming preprocessor (`/Zc:preprocessor`, set in
+`CMakeLists.txt`); the tests pass raw string literals and
+braced initializers as macro arguments, which the legacy preprocessor doesn't
+handle reliably.

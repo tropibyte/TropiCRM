@@ -62,6 +62,18 @@ public:
     /// Completes one. Throws ApiError for a bad or expired token.
     void reset_password(const std::string& username, const std::string& token, const std::string& new_password);
 
+    /// Forgets failure counts that no longer matter: no lockout in force and
+    /// no failure within the last lockout window. (Every username anyone
+    /// tries gets an entry, so without this the table only grows.)
+    size_t prune(int64_t now_ms);
+
+    /// Usernames with failed logins being tracked.
+    size_t tracked_usernames() const;
+
+    /// Forgets failed logins and lifts any lockout for `username`. Lockouts
+    /// live here, in memory, not on the stored user.
+    void clear_lockout(const std::string& username);
+
     /// Creates an API key for the user and returns it (shown once).
     std::string create_api_key(engine::Org& org, auth::User* user, const std::string& label);
 
@@ -71,6 +83,7 @@ private:
     struct Failures {
         int count = 0;
         int64_t locked_until = 0;
+        int64_t last_failure = 0;
     };
 
     engine::Principal from_token(const std::string& token) const;
@@ -81,8 +94,8 @@ private:
     auth::TokenService& tokens_;
     services::Outbox& outbox_;
     AuthSettings settings_;
-    std::mutex mu_;
-    std::map<std::string, Failures> failures_;  // by username as submitted
+    mutable std::mutex mu_;
+    std::map<std::string, Failures> failures_;  // by lowercase username
 };
 
 /// The value of a cookie in the request, or "".

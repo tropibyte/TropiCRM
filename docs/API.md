@@ -75,7 +75,7 @@ Errors use HTTP status codes and a JSON array body:
 
 | Status | Typical codes |
 | --- | --- |
-| 400 | `INVALID_FIELD`, `REQUIRED_FIELD_MISSING`, `FIELD_CUSTOM_VALIDATION_EXCEPTION`, `MALFORMED_QUERY`, `INVALID_QUERY_LOCATOR`, `DUPLICATE_VALUE`, `ENTITY_IS_LOCKED`, OAuth errors (`invalid_grant`, …) |
+| 400 | `INVALID_FIELD`, `REQUIRED_FIELD_MISSING`, `FIELD_CUSTOM_VALIDATION_EXCEPTION`, `MALFORMED_QUERY`, `INVALID_QUERY_LOCATOR`, `DUPLICATE_VALUE`, `ENTITY_IS_LOCKED`, `STORAGE_LIMIT_EXCEEDED` (new records once the org's `storageMb` is used up), OAuth errors (`invalid_grant`, …) |
 | 401 | `INVALID_SESSION_ID` |
 | 403 | `INSUFFICIENT_ACCESS`, `INSUFFICIENT_ACCESS_OR_READONLY`, `API_DISABLED_FOR_ORG`, `WEB_FORMS_DISABLED` |
 | 404 | `NOT_FOUND`, `ENTITY_IS_DELETED` |
@@ -86,6 +86,23 @@ Errors use HTTP status codes and a JSON array body:
 | 429 | `REQUEST_LIMIT_EXCEEDED` — the org's daily allowance, or the per-address limit on public endpoints (with `Retry-After`) |
 | 500 | `UNKNOWN_EXCEPTION` |
 
+### Writes are atomic
+
+Every request that changes data (POST, PATCH, PUT, DELETE) either happens
+completely or not at all. When it fails -- with any error status -- nothing
+it did remains: not the record saved before its workflow rule failed, not
+the account created before a lead conversion failed at the opportunity, not
+an approval marked approved whose outcome couldn't be applied, not part of a
+setup change. Webhooks, email (workflow alerts, template sends, reset
+codes), search indexing and setup audit entries for a request happen only
+once it has succeeded. While a write request runs, other requests to the
+same org wait for it; reads never see half of it.
+
+The same holds for each web form submission, each row of a bulk job and
+each subrequest of a composite (see [Composite requests](#composite-requests)).
+Some things aren't undone: the daily API count, record ids, recently viewed
+items, and failed login attempts (which count towards a lockout).
+
 ### Usage header
 
 Every authenticated response carries
@@ -95,8 +112,11 @@ allowance.
 ### CORS
 
 Cross-origin requests are allowed from the origins listed in
-`cors.allowed_origins` (comma-separated). Preflight requests are answered
-without authentication.
+`cors.allowed_origins` (comma-separated); those origins may send the `sid`
+session cookie. An entry of `*` lets any origin call the API with a bearer
+token or API key, but never with the cookie. The list is empty by default,
+which allows no cross-origin access. Preflight requests are answered without
+authentication.
 
 ---
 
@@ -160,7 +180,9 @@ Response `200`:
 
 After `auth.max_failed_logins` bad passwords in a row the user is locked out
 for `auth.lockout_minutes`. Inactive users and users of suspended orgs cannot
-log in.
+log in. Changing or resetting a user's password ends their existing
+sessions: access tokens issued before the change stop working and refresh
+tokens are revoked.
 
 ### `POST /services/oauth2/revoke`
 
@@ -354,7 +376,8 @@ favours exact and rare terms in short records. `limit` is 1–200 (default 25).
 ### `POST …/composite`
 
 Runs up to 25 subrequests in order. Later subrequests can refer to the
-results of earlier ones with `@{referenceId.field}`.
+results of earlier ones with `@{referenceId.field}`. Subrequests can't be
+composite requests themselves.
 
 ```json
 {
@@ -379,8 +402,29 @@ Response:
 }
 ```
 
-With `allOrNone`, a failed subrequest stops processing and the records
-created earlier in the request are rolled back.
+With `allOrNone: true` the subrequests form one transaction:
+
+* **All or nothing.** If any subrequest fails, processing stops and
+  everything the earlier ones did is undone: records created, updated or
+  deleted (including what workflow rules, roll-ups and field history did
+  because of them), auto-numbers, and configuration such as fields, users,
+  profiles, settings and webhooks. Every subrequest is then reported as
+  failed: the one that failed with its error, the others with
+  `PROCESSING_HALTED`.
+* **Effects only on success.** Webhooks, email (workflow alerts, template
+  sends, password-reset codes), search indexing and setup audit entries
+  happen only once the whole request has succeeded.
+* **Isolated.** Other requests to the org wait until the transaction
+  finishes, so they never see part of it. Later subrequests do see what
+  earlier ones did.
+* **Durable.** A crash before the transaction finishes loses all of it.
+* Bulk job endpoints can't be used in an `allOrNone` composite (jobs run
+  in the background after the request).
+
+Without `allOrNone`, each subrequest stands on its own: later ones still run
+after a failure. Each is atomic by itself (see [Writes are
+atomic](#writes-are-atomic)): a failed subrequest leaves nothing behind,
+and the others keep their results.
 
 ---
 
@@ -495,10 +539,16 @@ Marketing User and Integration User.
   "recycleBinDays": 15,
   "duplicateRules": true,
   "webForms": false,
+  "webFormReturnHosts": ["www.example.com", "*.example.org"],
   "businessHours": {"startMinute": 540, "endMinute": 1020, "workdays": 62,
                     "slaHours": {"High": 4, "Medium": 24, "Low": 72}}
 }
 ```
+
+`currencyRates` must be between 1e-9 and 1e9. Business hours must be a
+non-empty span within one day with at least one working day (`workdays` is a
+bit per weekday, Sunday = 1). `webFormReturnHosts` lists where web forms may
+redirect (see [Web-to-Lead](#web-to-lead-and-web-to-case)).
 
 ---
 
@@ -561,7 +611,8 @@ contact and opportunity. A converted lead can't be edited or converted again.
 `{"object": "Account", "masterId": "001…", "duplicateIds": ["001…"], "fields": {"Phone": "555-0100"}}`.
 Merges one or two duplicates into the master. `fields` holds values to write
 to the master first, typically the ones chosen from the duplicates. Related
-records are re-parented to the master and the duplicates are deleted.
+records are re-parented to the master and the duplicates are deleted, so the
+caller needs edit access to the master and delete access to each duplicate.
 Returns the master ID, the merged IDs and how many related records moved.
 
 ### Transfer ownership — `POST …/actions/transferOwnership`
@@ -600,12 +651,16 @@ field update is applied.
 | `POST …/emailTemplates/{id}/send` | Renders and queues the message in the outbox. |
 
 Merge fields look like `{!FirstName}` or `{!Account.Name}`, with an optional
-fallback: `{!Title, "there"}`.
+fallback: `{!Title, "there"}`. Fields are filled in with the access of the
+user rendering the template: a field they can't read, or one reached
+through a record they can't see, renders as blank (or the fallback).
 
 ### `GET …/outbox`
 
 Messages queued for delivery (password resets, email alerts, template sends).
-Administrators only.
+Administrators only. Password-reset messages are listed with
+`"confidential": true` and their body withheld: the code in them would let
+whoever reads it take over the recipient's account.
 
 ---
 
@@ -650,7 +705,10 @@ from the same report.
 | `DELETE …/analytics/dashboards/{id}` | Deletes a dashboard. |
 | `POST …/analytics/dashboards/{id}/run` | Runs every component's report and returns the results. |
 
-With `runningUserId`, every viewer sees the data as that user sees it.
+With `runningUserId`, every viewer sees the data as that user sees it. Only
+users with *View All Data* can set a running user other than themselves, and
+a dashboard runs as its running user only while its owner still has that
+permission; otherwise it runs as the viewer.
 
 ### Forecasts — `GET …/forecasts?start=2026-10-01&end=2026-12-31`
 
@@ -702,6 +760,13 @@ these headers:
 Failed deliveries are retried with exponential backoff up to
 `webhooks.max_attempts` times.
 
+Webhooks only reach public addresses. URLs naming `localhost` or a
+loopback, private, link-local or other reserved IP address are refused
+when the webhook is created, and a hostname that resolves to such an
+address fails at delivery. Set `webhooks.allow_private_networks = true` if
+your receivers live on an internal network. Custom header names must be
+valid HTTP tokens, and values can't contain line breaks.
+
 ---
 
 ## Files
@@ -727,7 +792,7 @@ The org must enable `webForms` in its settings.
 | Parameter | Meaning |
 | --- | --- |
 | `oid` | Org ID (query string or form field). |
-| `retURL` | Where to redirect the browser afterwards. Without it the response is JSON. |
+| `retURL` | Where to redirect the browser afterwards: an `http(s)` URL whose host is listed in the org setting `webFormReturnHosts` (`"example.com"`, or `"*.example.com"` for subdomains). Otherwise, or without it, the response is JSON. |
 | `email`, `name` | For cases, stored as `SuppliedEmail` and `SuppliedName`. |
 | any field name | Set on the new record. |
 
@@ -744,7 +809,7 @@ These endpoints are rate limited per client address
 | `GET …/recent` | Records the caller viewed recently. |
 | `GET …/tooling/healthCheck` | Security settings scored against recommended values. |
 | `GET /healthz` | Liveness probe; no authentication. |
-| `GET /metrics` | Request counters and latencies in Prometheus text format. |
+| `GET /metrics` | Request counters, latencies and per-org usage in Prometheus text format. Needs `Authorization: Bearer <token>` matching `metrics.token_sha256`, or `X-Platform-Admin-Key`. |
 
 ---
 

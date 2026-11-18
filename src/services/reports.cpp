@@ -175,7 +175,9 @@ std::string report_to_csv(const ReportDef& def, const json::Value& run) {
     if (!rows.is_array()) return out;
     for (const json::Value& row : rows.as_array()) {
         std::vector<std::string> cells;
-        for (const json::Value& cell : row.as_array()) cells.push_back(cell_text(cell));
+        // Report data comes from many users (and web forms); keep spreadsheet
+        // programs from running any of it as a formula.
+        for (const json::Value& cell : row.as_array()) cells.push_back(csv::spreadsheet_safe(cell_text(cell)));
         out += csv::format_row(cells);
     }
     return out;

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 #include <string>
 
 #include "model/errors.hpp"
@@ -75,8 +74,34 @@ FieldValue number_value(const FieldDef& f, double d) {
 }  // namespace
 
 bool is_valid_email(std::string_view s) {
-    static const std::regex kEmail(R"(^([a-zA-Z0-9_\.\-\+])+\@(([a-zA-Z0-9\-])+\.)+([a-zA-Z0-9]{2,6})+$)");
-    return std::regex_match(s.begin(), s.end(), kEmail);
+    // The same language as the regex this replaces,
+    //   ^[A-Za-z0-9_.+-]+@([A-Za-z0-9-]+\.)+[A-Za-z0-9]{2,}$
+    // checked directly: std::regex recurses per character and could
+    // exhaust the stack on long input.
+    auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+    const size_t at = s.find('@');
+    if (at == std::string_view::npos || at == 0) return false;
+    for (char c : s.substr(0, at)) {
+        if (!alnum(c) && c != '_' && c != '.' && c != '+' && c != '-') return false;
+    }
+    const std::string_view domain = s.substr(at + 1);
+    const size_t last_dot = domain.rfind('.');
+    if (last_dot == std::string_view::npos) return false;
+    const std::string_view tld = domain.substr(last_dot + 1);
+    if (tld.size() < 2) return false;
+    for (char c : tld) {
+        if (!alnum(c)) return false;
+    }
+    size_t start = 0;
+    while (start < last_dot) {  // every label before the last dot
+        const size_t dot = domain.find('.', start);
+        if (dot == start) return false;  // empty label
+        for (char c : domain.substr(start, dot - start)) {
+            if (!alnum(c) && c != '-') return false;
+        }
+        start = dot + 1;
+    }
+    return start == last_dot + 1;
 }
 
 double check_precision(const FieldDef& f, double v) {

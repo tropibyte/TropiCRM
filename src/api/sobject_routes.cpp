@@ -10,6 +10,8 @@
 #include "util/id.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "util/url.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -41,13 +43,25 @@ engine::SaveOptions save_options(const http::Request& req) {
     return opts;
 }
 
+/// `attachment` with the file name both as a quoted ASCII fallback (quotes,
+/// backslashes, control and non-ASCII characters replaced) and, per RFC
+/// 6266/5987, percent-encoded UTF-8.
+std::string content_disposition(const std::string& name) {
+    std::string ascii;
+    for (char c : name) {
+        const auto u = static_cast<unsigned char>(c);
+        ascii += (u < 0x20 || u >= 0x7F || c == '"' || c == '\\') ? '_' : c;
+    }
+    return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + url::percent_encode(name);
+}
+
 std::string etag(const Record& r) {
     return "\"v" + std::to_string(r.version) + "\"";
 }
 
 json::Value record_json(const engine::Principal& who, const std::string& object, const Record& r,
                         const std::vector<std::string>* fields) {
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     const meta::ObjectDef* obj = who.org->schema.object(object);
     engine::AccessChecker access(*who.org, who);
     if (fields != nullptr) {
@@ -88,16 +102,13 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
               engine::Org& org = *who.org;
               json::Value v = json::Value::object();
               json::Value api = json::Value::object();
-              const int64_t used = org.usage.calls.load();
+              engine::OrgReadLock lock(org);
+              const int64_t used = org.usage.calls_on(timeutil::today_utc());
               api.set("Max", org.settings.api_calls_per_day);
               api.set("Remaining", std::max<int64_t>(0, org.settings.api_calls_per_day - used));
               v.set("DailyApiRequests", std::move(api));
               json::Value storage = json::Value::object();
-              uint64_t bytes = 0;
-              {
-                  std::shared_lock<std::shared_mutex> lock(org.mutex());
-                  bytes = org.db.approximate_bytes();
-              }
+              const uint64_t bytes = org.db.approximate_bytes();
               storage.set("Max", org.settings.storage_mb);
               storage.set("Remaining", org.settings.storage_mb - static_cast<int64_t>(bytes / (1024 * 1024)));
               v.set("DataStorageMB", std::move(storage));
@@ -106,7 +117,7 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
 
     r.get("/services/data/v1/sobjects", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               engine::AccessChecker access(*who.org, who);
               json::Value list = json::Value::array();
               for (const meta::ObjectDef* o : who.org->schema.objects()) {
@@ -135,9 +146,16 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
 
     r.get("/services/data/v1/sobjects/{object}/describe", authed(ctx, [&ctx](http::Request& req) {
               const engine::Principal& who = principal(req);
-              const std::string key = who.org->id() + "/" + str::to_lower(req.path_param("object"));
+              engine::OrgReadLock lock(*who.org);
+              // Describe output depends on the schema and on the caller's
+              // object and field permissions, so the key covers all three.
+              // The profile fingerprint is of the exact permissions this
+              // request runs with, which also makes a hit safe to serve
+              // without repeating the read check below.
+              const std::string key = who.org->id() + "/" + std::to_string(who.org->schema_version()) + "/" +
+                                      crypto::to_hex(crypto::sha256(who.profile.to_json().dump())) + "/" +
+                                      str::to_lower(req.path_param("object"));
               if (auto cached = ctx.describe_cache.get(key)) return json_response(200, *cached);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
               const meta::ObjectDef* obj = who.org->schema.object(req.path_param("object"));
               if (obj == nullptr) throw errors::not_found();
               engine::AccessChecker access(*who.org, who);
@@ -149,7 +167,7 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
 
     r.get("/services/data/v1/sobjects/{object}", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               const meta::ObjectDef* obj = who.org->schema.object(req.path_param("object"));
               if (obj == nullptr) throw errors::not_found();
               engine::AccessChecker access(*who.org, who);
@@ -231,7 +249,8 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
                 const std::string& value = req.path_param("value");
                 auto result = ctx.records.upsert(who, object, field, value, body_object(req), save_options(req));
                 http::Response resp = json_response(result.created ? 201 : 200, save_result(result.record.id, result.created));
-                resp.headers.set("Location", std::string(kApiBase) + "/sobjects/" + object + "/" + field + "/" + value);
+                resp.headers.set("Location", std::string(kApiBase) + "/sobjects/" + url::percent_encode(object) + "/" +
+                                                 url::percent_encode(field) + "/" + url::percent_encode(value));
                 return resp;
             }));
 
@@ -263,7 +282,7 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
                const json::Value body = body_object(req);
                const Record rec = ctx.records.get(who, req.path_param("object"), req.path_param("id"));
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                const meta::ObjectDef* obj = org.schema.object(rec.object);
                engine::AccessChecker access(org, who);
                if (!access.can_delete(*obj, rec)) throw errors::forbidden("Only the owner or an administrator can share");
@@ -301,9 +320,10 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
                Record att = ctx.records.create(who, "Attachment", fields);
 
                const std::string key = ctx.files.save(who.org->id(), att.id, name, req.body);
+               engine::undo_on_rollback([&ctx, org_id = who.org->id(), key] { ctx.files.remove(org_id, key); });
                {
                    engine::Org& org = *who.org;
-                   std::unique_lock<std::shared_mutex> lock(org.mutex());
+                   engine::OrgWriteLock lock(org);
                    att.set("_StorageKey", FieldValue::string(key));
                    att.set("BodyLength", FieldValue::number(static_cast<double>(req.body.size())));
                    att.set("ContentHash", FieldValue::string(crypto::to_hex(crypto::sha256(req.body))));
@@ -324,13 +344,13 @@ void register_sobject_routes(http::Router& r, ApiContext& ctx) {
               http::Response resp = http::Response::text(200, std::move(bytes),
                                                          att.text("ContentType").empty() ? "application/octet-stream"
                                                                                          : att.text("ContentType"));
-              resp.headers.set("Content-Disposition", "attachment; filename=\"" + att.text("Name") + "\"");
+              resp.headers.set("Content-Disposition", content_disposition(att.text("Name")));
               return resp;
           }));
 
     r.get("/services/data/v1/recyclebin", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               engine::AccessChecker access(*who.org, who);
               json::Value records = json::Value::array();
               for (const meta::ObjectDef* obj : who.org->schema.objects()) {

@@ -61,6 +61,21 @@ private:
         }
     }
 
+    /// Counts one level of array/object nesting for its lifetime.
+    class Nesting {
+    public:
+        explicit Nesting(Parser& p) : p_(p) {
+            if (p_.depth_ >= kMaxDepth) p_.fail("nesting is deeper than " + std::to_string(kMaxDepth) + " levels");
+            ++p_.depth_;
+        }
+        ~Nesting() { --p_.depth_; }
+        Nesting(const Nesting&) = delete;
+        Nesting& operator=(const Nesting&) = delete;
+
+    private:
+        Parser& p_;
+    };
+
     bool consume(char c) {
         if (pos_ < s_.size() && s_[pos_] == c) {
             ++pos_;
@@ -88,6 +103,7 @@ private:
     }
 
     Value parse_object() {
+        const Nesting nesting(*this);
         ++pos_;  // '{'
         Value obj = Value::object();
         skip_ws();
@@ -109,6 +125,7 @@ private:
     }
 
     Value parse_array() {
+        const Nesting nesting(*this);
         ++pos_;  // '['
         Value arr = Value::array();
         skip_ws();
@@ -221,6 +238,7 @@ private:
 
     std::string_view s_;
     size_t pos_ = 0;
+    size_t depth_ = 0;
 };
 
 void indent_to(std::string& out, int indent) {
@@ -413,6 +431,10 @@ void Value::dump_to(std::string& out, bool pretty, int indent) const {
         case Type::Number:
             if (is_int_) {
                 out += std::to_string(int_);
+            } else if (!std::isfinite(num_)) {
+                // JSON has no NaN or Infinity; writing them made snapshot and
+                // log lines unparseable.
+                out += "null";
             } else {
                 out += str::format_double(num_, 15);
             }

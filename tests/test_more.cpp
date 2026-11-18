@@ -5,6 +5,7 @@
 // date literals, notes, custom formula types and describe for custom objects.
 
 #include <chrono>
+#include <shared_mutex>
 #include <thread>
 
 #include "harness.hpp"
@@ -96,6 +97,44 @@ TEST(bulk_ops, abort_and_state_rules) {
     CHECK_EQ(f.api.get("/services/data/v1/jobs/ingest/" + id, token).status, 404);
 }
 
+TEST(bulk_ops, abort_and_delete_while_running) {
+    Fixture f;
+    auto job = f.api.post("/services/data/v1/jobs/ingest", f.obj({{"object", "Account"}, {"operation", "insert"}}),
+                          f.admin_token);
+    REQUIRE_EQ(job.status, 201);
+    const std::string id = job.json.get_string("id");
+    std::string csv = "Name\n";
+    for (int i = 0; i < 3000; ++i) csv += "Bulk Account " + std::to_string(i) + "\n";
+    REQUIRE_EQ(f.api.call("PUT", "/services/data/v1/jobs/ingest/" + id + "/batches", csv, f.admin_token,
+                          {{"Content-Type", "text/csv"}})
+                   .status,
+               201);
+    REQUIRE_EQ(f.api.patch("/services/data/v1/jobs/ingest/" + id, f.obj({{"state", "UploadComplete"}}), f.admin_token)
+                   .status,
+               200);
+
+    // Read progress while the worker is writing it.
+    int64_t last = 0;
+    for (int i = 0; i < 500; ++i) {
+        auto info = f.api.get("/services/data/v1/jobs/ingest/" + id, f.admin_token);
+        const int64_t processed = info.json.get_int("numberRecordsProcessed");
+        CHECK(processed >= last);
+        last = processed;
+        const std::string state = info.json.get_string("state");
+        if (state != "UploadComplete" && processed > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // Abort and delete it, most likely while the worker is mid-row. The
+    // worker must neither touch freed memory nor resurrect the job.
+    f.api.patch("/services/data/v1/jobs/ingest/" + id, f.obj({{"state", "Aborted"}}), f.admin_token);
+    CHECK_EQ(f.api.del("/services/data/v1/jobs/ingest/" + id, f.admin_token).status, 204);
+    CHECK_EQ(f.api.get("/services/data/v1/jobs/ingest/" + id, f.admin_token).status, 404);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int64_t created = f.api.query("SELECT COUNT() FROM Account", f.admin_token).json.get_int("totalSize");
+    CHECK(created >= 0 && created <= 3000);
+}
+
 TEST(picklists, multi_select_and_includes) {
     Fixture f;
     REQUIRE_EQ(f.api.post("/services/data/v1/tooling/objects/Account/fields",
@@ -127,7 +166,17 @@ TEST(picklists, multi_select_and_includes) {
 
 TEST(query_dates, relative_literals) {
     Fixture f;
-    const int64_t today = timeutil::today_utc();
+    // Relative date literals are evaluated in the org's time zone
+    // (docs/QUERY.md), so "today" has to be the org's local date as well. The
+    // UTC date is a day ahead of it for several hours each day, and using it
+    // made this test fail whenever it ran in that window.
+    int64_t today = 0;
+    {
+        auto org = f.api.app.registry().find(f.org_id);
+        REQUIRE(org != nullptr);
+        std::shared_lock<std::shared_mutex> lock(org->mutex());
+        today = org->tz().local_date(timeutil::now_ms());
+    }
     auto day = [&](int64_t offset) { return timeutil::format_date(today + offset); };
     f.api.create(f.admin_token, "Task", f.obj({{"Subject", "Overdue"}, {"ActivityDate", day(-10)}}));
     f.api.create(f.admin_token, "Task", f.obj({{"Subject", "Soon"}, {"ActivityDate", day(3)}}));

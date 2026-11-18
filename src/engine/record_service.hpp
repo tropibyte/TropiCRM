@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "engine/access.hpp"
@@ -60,7 +62,11 @@ class RecordService {
 public:
     explicit RecordService(RecordHooks* hooks = nullptr) : hooks_(hooks) {}
 
-    // Public entry points; each takes the org lock itself.
+    // Public entry points. Each takes the org lock itself and is atomic: it
+    // runs in a transaction of its own (see AtomicScope), or in a savepoint
+    // of the calling thread's transaction, so a failure at any step --
+    // validation, a roll-up, a workflow action -- undoes every change it made
+    // and no record events are delivered for it.
     Record create(const Principal& who, const std::string& object, const json::Value& fields,
                   const SaveOptions& options = {});
     Record update(const Principal& who, const std::string& object, const std::string& id, const json::Value& fields,
@@ -90,17 +96,27 @@ public:
     size_t purge_expired(Org& org, int64_t now_ms);
 
     // Building blocks for callers that already hold the org's unique lock
-    // (lead conversion, workflow actions, bulk jobs).
+    // (lead conversion, workflow actions, merges). Inside a transaction
+    // each is undone by itself if it fails; outside one, changes made before
+    // the failure stay.
     Record create_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const json::Value& fields,
                          const SaveOptions& options);
     Record update_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const std::string& id,
                          const json::Value& fields, const SaveOptions& options);
     void remove_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const std::string& id);
 
-    RecordHooks* hooks() const { return hooks_; }
+    /// Where record events go: inside an OrgTransaction, a queue delivered
+    /// on commit; otherwise the real hooks.
+    RecordHooks* hooks() const;
+    /// The real hooks, whatever the current transaction.
+    RecordHooks* real_hooks() const { return hooks_; }
 
 private:
-    enum class Mode { Create, Update, Upsert };
+    enum class Mode { Create, Update };
+
+    UpsertResult upsert_locked(Org& org, const Principal& who, const std::string& object,
+                               const std::string& external_field, const std::string& external_value,
+                               const json::Value& fields, const SaveOptions& options);
 
     static const meta::ObjectDef& require_object(const Org& org, std::string_view name);
 
@@ -134,9 +150,10 @@ private:
 void apply_standard_behavior(const Org& org, const meta::ObjectDef& obj, Record* r, const Record* before,
                              const json::Value& requested);
 
-/// Adds `hours` of business time to `start_ms` using the org's business
-/// hours.
-int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh);
+/// Adds `hours` of business time to `start_ms`, with business hours read in
+/// the org's time zone `tz`. Returns `start_ms` if the business hours contain
+/// no time at all (no workdays, or an empty daily window).
+int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh, const timeutil::TimeZone& tz);
 
 /// Converts an amount from one currency to another using the org's rates.
 double convert_currency(const OrgSettings& settings, double amount, const std::string& from, const std::string& to);

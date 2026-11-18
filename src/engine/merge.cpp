@@ -12,12 +12,13 @@
 #include "util/id.hpp"
 #include "util/log.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 
 MergeResult merge_records(RecordService& records, const Principal& who, const MergeRequest& request) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, records.real_hooks());  // all of the merge, or none of it
     const meta::ObjectDef* obj = org.schema.object(request.object);
     if (obj == nullptr || (obj->name != "Account" && obj->name != "Contact" && obj->name != "Lead")) {
         throw errors::invalid_field("object", "Merge supports Account, Contact and Lead");
@@ -41,7 +42,12 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         if (!ids::normalize(raw, &id)) throw errors::bad_request("MALFORMED_ID", "Malformed duplicate id " + raw);
         if (id == master_id) throw errors::invalid_field("duplicateIds", "The master can't be merged into itself");
         const Record* dup = table.get(id);
-        if (dup == nullptr || dup->is_deleted()) throw errors::not_found("No such duplicate " + raw);
+        // Merging deletes the duplicate and moves its related records, so the
+        // caller needs delete access to it -- not just its id.
+        if (dup == nullptr || dup->is_deleted() || !access.can_read(*obj, *dup)) {
+            throw errors::not_found("No such duplicate " + raw);
+        }
+        if (!access.can_delete(*obj, *dup)) throw errors::forbidden("You can't delete duplicate " + raw);
         dups.push_back(id);
     }
 
@@ -101,6 +107,7 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         if (records.hooks()) records.hooks()->deleted(org, *obj, dup);
         result.merged_ids.push_back(id);
     }
+    scope.commit();
     log::info("merge", org.id(), ": merged ", dups.size(), " ", obj->name, " records into ", master_id);
     return result;
 }
@@ -109,7 +116,9 @@ TransferResult transfer_ownership(RecordService& records, const Principal& who, 
                                   const std::string& from_user, const std::string& to_user) {
     if (!who.profile.modify_all_data) throw errors::forbidden("Transferring records requires Modify All Data");
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // Records that fail to transfer are reported and skipped (each update is
+    // undone by itself); the rest commit together.
+    AtomicScope scope(org, records.real_hooks());
     const meta::ObjectDef* obj = org.schema.object(object);
     if (obj == nullptr || obj->field("OwnerId") == nullptr) throw errors::invalid_field("object", "Unsupported object");
     const auth::User* to = org.users.find(to_user);
@@ -132,6 +141,7 @@ TransferResult transfer_ownership(RecordService& records, const Principal& who, 
             result.failed_ids.push_back(id);
         }
     }
+    scope.commit();
     return result;
 }
 

@@ -34,7 +34,14 @@ bool ThreadPool::submit(std::function<void()> task) {
 }
 
 void ThreadPool::shutdown() {
-    stopping_ = true;
+    // stopping_ is part of the workers' wait predicate, so it must change
+    // under mu_: otherwise the write races with the predicate check, and a
+    // worker that has just evaluated the predicate but not yet blocked can
+    // miss the notification and sleep forever, hanging the join below.
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stopping_ = true;
+    }
     cv_.notify_all();
     for (std::thread& t : threads_) {
         if (t.joinable()) t.join();

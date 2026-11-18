@@ -19,7 +19,8 @@ case-insensitive.
 
 Every query runs as the calling user: records they can't see are skipped,
 and fields hidden by field-level security can't be selected, filtered or
-sorted on.
+sorted on. A parent record the user can't see, reached through a lookup,
+is treated like an empty lookup.
 
 ---
 
@@ -57,7 +58,8 @@ Parent fields come back as nested objects:
 {"attributes": {…}, "Id": "003…", "Name": "Hank Scorpio", "Account": {"Name": "Globex", "Owner": {"Name": "Ada Admin"}}}
 ```
 
-When the lookup is empty the relationship is `null`.
+When the lookup is empty, or points at a record the caller can't see, the
+parent's fields are `null`.
 
 ### Child subqueries
 

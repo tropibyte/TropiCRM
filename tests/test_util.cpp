@@ -408,6 +408,17 @@ TEST(thread_pool, runs_tasks) {
     CHECK_EQ(sum.load(), 5050);
 }
 
+TEST(thread_pool, shutdown_wakes_idle_workers) {
+    // Every worker is idle in the condition-variable wait when shutdown()
+    // runs. Each must observe the stop flag and exit; a lost wakeup would
+    // hang the join (and the suite's timeout would report it).
+    for (int i = 0; i < 200; ++i) {
+        ThreadPool pool(4, "idle");
+        pool.shutdown();
+        CHECK(!pool.submit([] {}));
+    }
+}
+
 TEST(thread_pool, bounded_queue_rejects) {
     std::atomic<bool> release{false};
     ThreadPool pool(1, "bounded", 1);

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,16 +43,32 @@ struct OrgSettings {
     int recycle_bin_days = 15;
     bool duplicate_rules = true;
     bool web_forms = true;  // public web-to-lead / web-to-case endpoints
+    /// Hosts a web form's retURL may redirect to ("example.com", or
+    /// "*.example.com" for its subdomains). Empty: no redirects.
+    std::vector<std::string> web_form_return_hosts;
     BusinessHours hours;
 
     json::Value to_json() const;
     static OrgSettings from_json(const json::Value& v);
 };
 
-/// Daily API call accounting for one org.
-struct ApiUsage {
-    std::atomic<uint32_t> calls{0};
-    std::atomic<int64_t> day{0};
+/// Daily API call accounting for one org. Lock-free: the day and the count
+/// share one atomic word, so the first call of a new day resets the count
+/// and counts itself in a single step. (As two atomics, concurrent calls at
+/// midnight could interleave the reset with increments.)
+class ApiUsage {
+public:
+    /// Counts a call made on `day` (days since the epoch, UTC) if fewer than
+    /// `limit` calls have been counted that day. Once the allowance is used
+    /// up, returns false and counts nothing. `*used` receives the day's count
+    /// afterwards.
+    bool try_count(int64_t day, int64_t limit, uint32_t* used = nullptr);
+
+    /// Calls counted on `day`.
+    uint32_t calls_on(int64_t day) const;
+
+private:
+    std::atomic<uint64_t> state_{0};  // (day << 32) | calls
 };
 
 /// One tenant. Everything here is guarded by mutex(): take it shared to
@@ -64,7 +81,9 @@ public:
     const std::string& name() const { return name_; }
     const std::string& pod() const { return pod_; }
     int64_t created_at() const { return created_at_; }
-    bool active() const { return active_; }
+    /// Atomic, so it can be checked without the org lock (logins and web
+    /// forms check it before locking).
+    bool active() const { return active_.load(); }
     void set_active(bool on);
     void set_name(const std::string& name);
 
@@ -73,6 +92,18 @@ public:
     /// Loads persisted state, or reports that the org has none yet.
     bool open(std::string* error, bool* is_new);
 
+    /// Rebuilds the in-memory configuration (schema, users, profiles, roles,
+    /// sharing, settings, automation, counters) from what the database
+    /// holds. Touches every stored record (to seed the id generator); use
+    /// reload_config() to refresh only some parts. The caller holds the
+    /// exclusive lock.
+    void load_config();
+    /// Rebuilds the parts of the in-memory configuration stored under the
+    /// given metadata keys ("schema", "users", "counters"...; other keys
+    /// have no in-memory copy and are ignored) -- after a transaction that
+    /// changed them is rolled back. The caller holds the exclusive lock.
+    void reload_config(const std::set<std::string>& keys);
+
     /// Sets up a brand-new org: standard schema, default profiles and
     /// sharing, and the first administrator.
     void initialize(const std::string& admin_username, const std::string& admin_first, const std::string& admin_last,
@@ -80,6 +111,7 @@ public:
 
     // Persist one part of the org's configuration.
     void save_header();
+    /// Also bumps schema_version(); every schema change goes through here.
     void save_schema();
     void save_users();
     void save_profiles();
@@ -88,6 +120,10 @@ public:
     void save_settings();
     void save_automation();
     void save_counters();
+
+    /// Changes whenever the schema does. Lets caches keyed on it (describe)
+    /// notice schema changes. Guarded by mutex() like everything else.
+    uint64_t schema_version() const { return schema_version_; }
 
     std::string new_id(const std::string& key_prefix) { return ids.next(key_prefix); }
     timeutil::TimeZone tz() const;
@@ -105,6 +141,9 @@ public:
     AutomationConfig automation;
     ids::Generator ids;
     std::map<std::string, int64_t> autonumbers;
+    /// Round-robin position of each assignment rule, by rule id. In memory
+    /// only: after a restart rotation starts again from the first user.
+    std::map<std::string, size_t> assignment_cursor;
     ApiUsage usage;
 
 private:
@@ -112,7 +151,8 @@ private:
     std::string name_;
     std::string pod_;
     int64_t created_at_ = 0;
-    bool active_ = true;
+    std::atomic<bool> active_{true};
+    uint64_t schema_version_ = 0;
     mutable std::shared_mutex mu_;
 };
 
@@ -144,11 +184,18 @@ public:
 
     /// Usernames are unique platform-wide; the registry keeps the index.
     void index_user(const std::string& username, const std::string& org_id);
+    /// Claims `username` for `org_id` if no org uses it yet. The check and
+    /// the claim are one atomic step, so two orgs can't both get the name.
+    bool reserve_username(const std::string& username, const std::string& org_id);
     void unindex_user(const std::string& username);
     bool username_taken(const std::string& username) const;
 
     /// Writes a snapshot for every org whose log has grown past `threshold`.
     void snapshot_if_needed(uint64_t threshold);
+
+    /// Passed to every org's database (Database::set_sync_writes). Set
+    /// before load().
+    void set_sync_writes(bool on) { sync_writes_ = on; }
 
     uint32_t pbkdf2_iterations() const { return iterations_; }
 
@@ -161,6 +208,7 @@ private:
     std::map<std::string, std::shared_ptr<Org>> orgs_;
     std::unordered_map<std::string, std::string> usernames_;  // lowercase username -> org id
     uint64_t next_pod_ = 1;
+    bool sync_writes_ = true;
     ids::Generator org_ids_{"00", 1};
 };
 

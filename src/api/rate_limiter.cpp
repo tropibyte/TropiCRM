@@ -48,14 +48,22 @@ void RateLimiter::prune(int64_t now_ms) {
     }
 }
 
-std::string client_ip(const http::Request& req) {
-    const std::string forwarded = req.headers.get("X-Forwarded-For");
-    if (!forwarded.empty()) {
-        const std::string first = str::split(forwarded, ',')[0];
-        return std::string(str::trim(first));
-    }
+std::string client_ip(const http::Request& req, const std::vector<std::string>& trusted_proxies) {
     const size_t colon = req.remote_addr.rfind(':');
-    return colon == std::string::npos ? req.remote_addr : req.remote_addr.substr(0, colon);
+    const std::string peer = colon == std::string::npos ? req.remote_addr : req.remote_addr.substr(0, colon);
+    auto trusted = [&](const std::string& addr) {
+        return std::find(trusted_proxies.begin(), trusted_proxies.end(), addr) != trusted_proxies.end();
+    };
+    if (!trusted(peer)) return peer;
+    // Each proxy appends the address it received the request from, so walk
+    // from the right: the first address that isn't one of our proxies is the
+    // client. Everything further left was supplied by the client.
+    const std::vector<std::string> hops = str::split(req.headers.get("X-Forwarded-For"), ',');
+    for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+        const std::string hop(str::trim(*it));
+        if (!hop.empty() && !trusted(hop)) return hop;
+    }
+    return peer;
 }
 
 }  // namespace tcrm::api

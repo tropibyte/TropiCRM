@@ -10,6 +10,7 @@
 #include "engine/records.hpp"
 #include "model/errors.hpp"
 #include "util/strutil.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::services {
 namespace {
@@ -124,8 +125,18 @@ void SearchService::saved(engine::Org& org, const meta::ObjectDef& obj, const Re
     index_for(org.id()).index(obj.name, after.id, terms);
 }
 
+void SearchService::deleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) {
+    (void)obj;
+    std::lock_guard<std::mutex> lock(mu_);
+    index_for(org.id()).remove(r.id);
+}
+
+void SearchService::undeleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) {
+    saved(org, obj, nullptr, r);
+}
+
 void SearchService::rebuild(engine::Org& org) {
-    std::shared_lock<std::shared_mutex> org_lock(org.mutex());
+    engine::OrgReadLock org_lock(org);
     std::lock_guard<std::mutex> lock(mu_);
     SearchIndex& idx = index_for(org.id());
     idx = SearchIndex();
@@ -145,7 +156,7 @@ json::Value SearchService::search(const engine::Principal& who, const Options& o
         throw errors::bad_request("MALFORMED_SEARCH", "Search term must be longer than one character");
     }
     engine::Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> org_lock(org.mutex());
+    engine::OrgReadLock org_lock(org);
     engine::AccessChecker access(org, who);
 
     std::set<std::string> objects;
@@ -167,7 +178,7 @@ json::Value SearchService::search(const engine::Principal& who, const Options& o
         if (obj == nullptr || !access.object_allowed(*obj, engine::ObjectOp::Read)) continue;
         const storage::Table* t = org.db.find_table(obj->name);
         const Record* r = t ? t->get(h.id) : nullptr;
-        if (r == nullptr || !access.can_read(*obj, *r)) continue;
+        if (r == nullptr || r->is_deleted() || !access.can_read(*obj, *r)) continue;
         json::Value row = json::Value::object();
         row.set("attributes", engine::record_attributes(obj->name, r->id));
         row.set("Id", r->id);

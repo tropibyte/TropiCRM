@@ -28,6 +28,8 @@
 #include <unistd.h>
 #endif
 
+#include "util/strutil.hpp"
+
 namespace tcrm::net {
 namespace {
 
@@ -56,6 +58,60 @@ std::string addr_to_string(const sockaddr* sa) {
         return "unknown";
     }
     return std::string(host) + ":" + std::to_string(port);
+}
+
+bool public_ipv4(const uint8_t* b) {
+    const uint32_t a = (uint32_t{b[0]} << 24) | (uint32_t{b[1]} << 16) | (uint32_t{b[2]} << 8) | b[3];
+    auto in = [a](uint32_t net, int bits) { return (a >> (32 - bits)) == (net >> (32 - bits)); };
+    return !(in(0x00000000, 8) ||    // "this network"
+             in(0x0A000000, 8) ||    // 10/8 private
+             in(0x64400000, 10) ||   // 100.64/10 carrier-grade NAT
+             in(0x7F000000, 8) ||    // loopback
+             in(0xA9FE0000, 16) ||   // 169.254/16 link-local, cloud metadata
+             in(0xAC100000, 12) ||   // 172.16/12 private
+             in(0xC0000000, 24) ||   // 192.0.0/24 protocol assignments
+             in(0xC0000200, 24) ||   // 192.0.2/24 documentation
+             in(0xC0A80000, 16) ||   // 192.168/16 private
+             in(0xC6120000, 15) ||   // 198.18/15 benchmarking
+             in(0xC6336400, 24) ||   // 198.51.100/24 documentation
+             in(0xCB007100, 24) ||   // 203.0.113/24 documentation
+             in(0xE0000000, 3));     // 224/4 multicast, 240/4 reserved, broadcast
+}
+
+bool public_ipv6(const uint8_t* b) {
+    auto zero = [b](int from, int to) {
+        for (int i = from; i < to; ++i) {
+            if (b[i] != 0) return false;
+        }
+        return true;
+    };
+    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) forms.
+    // This also covers :: and ::1, whose embedded 0.0.0.0 and 0.0.0.1 fall
+    // in 0.0.0.0/8.
+    if (zero(0, 10) && ((b[10] == 0xFF && b[11] == 0xFF) || (b[10] == 0 && b[11] == 0))) {
+        return public_ipv4(b + 12);
+    }
+    // NAT64 (64:ff9b::/96) embeds an IPv4 address; 64:ff9b:1::/48 is local.
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) {
+        return zero(4, 12) && public_ipv4(b + 12);
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address.
+    if (b[0] == 0x20 && b[1] == 0x02) return public_ipv4(b + 2);
+    // Teredo (2001::/32) and documentation (2001:db8::/32).
+    if (b[0] == 0x20 && b[1] == 0x01 && ((b[2] == 0 && b[3] == 0) || (b[2] == 0x0D && b[3] == 0xB8))) return false;
+    // Only global unicast (2000::/3) is public; this excludes unique-local
+    // fc00::/7, link-local fe80::/10, multicast ff00::/8 and the rest.
+    return (b[0] & 0xE0) == 0x20;
+}
+
+bool public_address(const sockaddr* sa) {
+    if (sa->sa_family == AF_INET) {
+        return public_ipv4(reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in*>(sa)->sin_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        return public_ipv6(reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr.s6_addr);
+    }
+    return false;
 }
 
 bool set_blocking(socket_t s, bool blocking) {
@@ -90,7 +146,7 @@ std::string last_error_text() {
 #ifdef _WIN32
     return "winsock error " + std::to_string(WSAGetLastError());
 #else
-    return std::strerror(errno);
+    return str::errno_text(errno);
 #endif
 }
 
@@ -242,7 +298,38 @@ Socket accept_connection(const Socket& listener, std::string* remote_addr) {
     }
 }
 
-Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::string* error) {
+int wait_readable(const Socket& s, int timeout_ms) {
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = static_cast<SOCKET>(s.fd());
+    pfd.events = POLLRDNORM;
+    const int r = WSAPoll(&pfd, 1, timeout_ms);
+    return r == SOCKET_ERROR ? -1 : r;
+#else
+    pollfd pfd{};
+    pfd.fd = s.fd();
+    pfd.events = POLLIN;
+    const int r = ::poll(&pfd, 1, timeout_ms);
+    if (r < 0 && errno == EINTR) return 0;
+    return r;
+#endif
+}
+
+std::optional<bool> ip_literal_is_public(const std::string& host) {
+    sockaddr_in v4{};
+    if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+        v4.sin_family = AF_INET;
+        return public_address(reinterpret_cast<const sockaddr*>(&v4));
+    }
+    sockaddr_in6 v6{};
+    if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
+        v6.sin6_family = AF_INET6;
+        return public_address(reinterpret_cast<const sockaddr*>(&v6));
+    }
+    return std::nullopt;
+}
+
+Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::string* error, bool public_only) {
     initialize();
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -255,7 +342,12 @@ Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::strin
         return Socket();
     }
     Socket result;
+    bool blocked = false;
     for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        if (public_only && !public_address(ai->ai_addr)) {
+            blocked = true;
+            continue;
+        }
         Socket s(static_cast<socket_t>(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol)));
         if (!s.valid()) continue;
         set_blocking(s.fd(), false);
@@ -295,7 +387,10 @@ Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::strin
         break;
     }
     freeaddrinfo(res);
-    if (!result.valid() && error) *error = "cannot connect to " + host + ":" + port_text;
+    if (!result.valid() && error) {
+        *error = blocked ? host + " resolves to a private or reserved address, which isn't allowed"
+                         : "cannot connect to " + host + ":" + port_text;
+    }
     return result;
 }
 

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <set>
@@ -50,6 +51,9 @@ private:
 class SearchService : public engine::RecordHooks {
 public:
     void saved(engine::Org& org, const meta::ObjectDef& obj, const Record* before, const Record& after) override;
+    /// Records in the recycle bin aren't searchable; undelete restores them.
+    void deleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) override;
+    void undeleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) override;
 
     /// Indexes everything already stored (at startup).
     void rebuild(engine::Org& org);

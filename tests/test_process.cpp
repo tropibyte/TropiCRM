@@ -3,6 +3,7 @@
 
 #include "harness.hpp"
 #include "services/templates.hpp"
+#include "util/crypto.hpp"
 
 using namespace tcrm;
 using testing::Fixture;
@@ -97,6 +98,59 @@ TEST(approvals, manager_approves_and_outcome_applies) {
     bool asked = false;
     for (const auto& m : email) asked |= m.to_user_id == mgr_id && m.subject.find("Approval requested") == 0;
     CHECK(asked);
+}
+
+TEST(templates, merge_fields_respect_permissions) {
+    Fixture f;
+    REQUIRE_EQ(f.api.post("/services/data/v1/tooling/objects/Account/fields",
+                          json::parse(R"({"name":"Secret__c","type":"string","length":40})"), f.admin_token)
+                   .status,
+               201);
+    auto profile = f.api.post("/services/data/v1/tooling/profiles",
+                              f.obj({{"name", "NoSecrets"}, {"cloneFrom", "Standard User"}}), f.admin_token);
+    REQUIRE_EQ(profile.status, 201);
+    REQUIRE_EQ(f.api.patch("/services/data/v1/tooling/profiles/" + profile.json.get_string("id"),
+                           json::parse(R"({"fieldPermissions": {"Account.Secret__c": {"read": false}}})"), f.admin_token)
+                   .status,
+               200);
+    const std::string user = testing::address("templater");
+    const std::string uid = f.api.create_user(f.admin_token, user, "Templater", "NoSecrets", "Templater2026");
+    const std::string token = f.api.login(user, "Templater2026");
+
+    // A hidden field on a record the user owns.
+    const std::string mine =
+        f.api.create(f.admin_token, "Account", f.obj({{"Name", "Mine"}, {"OwnerId", uid}, {"Secret__c", "s3cr3t"}}));
+    // A private account the user can't read, reached through a lookup on an
+    // opportunity they own.
+    const std::string hidden_acct =
+        f.api.create(f.admin_token, "Account", f.obj({{"Name", "Private Holdings"}, {"Secret__c", "other"}}));
+    const std::string opp = f.api.create(f.admin_token, "Opportunity",
+                                         f.obj({{"Name", "Deal"}, {"StageName", "Prospecting"}, {"CloseDate", "2026-12-01"},
+                                                {"OwnerId", uid}, {"AccountId", hidden_acct}}));
+    REQUIRE_EQ(f.api.get("/services/data/v1/sobjects/Account/" + hidden_acct, token).status, 404);
+
+    auto make = [&](const std::string& object, const std::string& body) {
+        json::Value t = json::Value::object();
+        t.set("name", object + " template");
+        t.set("object", object);
+        t.set("subject", "s");
+        t.set("body", body);
+        auto r = f.api.post("/services/data/v1/emailTemplates", t, f.admin_token);
+        REQUIRE_EQ(r.status, 201);
+        return r.json.get_string("id");
+    };
+    const std::string acct_tmpl = make("Account", "{!Name}: {!Secret__c, \"hidden\"}");
+    const std::string opp_tmpl = make("Opportunity", "{!Name} for {!Account.Name, \"n/a\"} ({!Account.Secret__c})");
+    auto render = [&](const std::string& tmpl, const std::string& record, const std::string& as) {
+        auto r = f.api.post("/services/data/v1/emailTemplates/" + tmpl + "/render", f.obj({{"recordId", record}}), as);
+        REQUIRE_EQ(r.status, 200);
+        return r.json.get_string("body");
+    };
+    CHECK_EQ(render(acct_tmpl, mine, token), std::string("Mine: hidden"));
+    CHECK_EQ(render(opp_tmpl, opp, token), std::string("Deal for n/a ()"));
+    // Admins still see everything.
+    CHECK_EQ(render(acct_tmpl, mine, f.admin_token), std::string("Mine: s3cr3t"));
+    CHECK_EQ(render(opp_tmpl, opp, f.admin_token), std::string("Deal for Private Holdings (other)"));
 }
 
 TEST(templates, render_and_send) {
@@ -254,12 +308,31 @@ TEST(web_forms, web_to_lead_and_case) {
 }
 
 TEST(metrics, prometheus_endpoint) {
-    Fixture f;
-    f.api.get("/services/data/v1/sobjects", f.admin_token);
-    f.api.get("/services/data/v1/nope", f.admin_token);
-    auto r = f.api.get("/metrics", "");
+    Config config = testing::test_config();
+    config.set("metrics.token_sha256", crypto::to_hex(crypto::sha256("scrape-token-for-tests")));
+    config.set("platform.admin_key_sha256", crypto::to_hex(crypto::sha256("platform-key-for-tests")));
+    testing::TestApp api(config);
+    const std::string admin = testing::address("metrics");
+    const std::string org_id = api.signup("Metrics", admin, "Metrics2026x");
+    const std::string token = api.login(admin, "Metrics2026x");
+    api.get("/services/data/v1/sobjects", token);
+    api.get("/services/data/v1/nope", token);
+
+    // The scrape token (as Prometheus sends it) or the platform key.
+    auto r = api.get("/metrics", "scrape-token-for-tests");
     REQUIRE_EQ(r.status, 200);
     CHECK(r.body.find("tropicrm_http_responses_total{class=\"2xx\"}") != std::string::npos);
-    CHECK(r.body.find("tropicrm_org_users{org_id=\"" + f.org_id) != std::string::npos);
+    CHECK(r.body.find("tropicrm_org_users{org_id=\"" + org_id) != std::string::npos);
     CHECK(r.headers.get("Content-Type").find("text/plain") == 0);
+    CHECK_EQ(api.call("GET", "/metrics", {}, {}, {{"X-Platform-Admin-Key", "platform-key-for-tests"}}).status, 200);
+
+    // Nobody else: it lists every org's name and usage.
+    CHECK_EQ(api.get("/metrics", "").status, 403);
+    CHECK_EQ(api.get("/metrics", "wrong-token").status, 403);
+    CHECK_EQ(api.get("/metrics", token).status, 403);  // an org admin's session isn't enough
+    CHECK_EQ(api.call("GET", "/metrics", {}, {}, {{"X-Platform-Admin-Key", "nope"}}).status, 403);
+    // With nothing configured, it's closed.
+    Fixture f;
+    CHECK_EQ(f.api.get("/metrics", "").status, 403);
+    CHECK_EQ(f.api.get("/metrics", f.admin_token).status, 403);
 }

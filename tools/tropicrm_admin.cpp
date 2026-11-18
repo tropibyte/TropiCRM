@@ -22,6 +22,7 @@
 #include "util/csv.hpp"
 #include "util/log.hpp"
 #include "util/strutil.hpp"
+#include "engine/transaction.hpp"
 
 namespace {
 
@@ -50,7 +51,7 @@ int fail(const std::string& msg) {
 tcrm::engine::Principal login_as(tcrm::Application& app, const std::string& username) {
     auto org = app.registry().find_by_username(username);
     if (!org) throw std::runtime_error("no such user: " + username);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     const tcrm::auth::User* u = org->users.find_by_username(username);
     if (u == nullptr) throw std::runtime_error("no such user: " + username);
     return tcrm::api::Authenticator::principal_for(org, *u);
@@ -58,7 +59,7 @@ tcrm::engine::Principal login_as(tcrm::Application& app, const std::string& user
 
 int cmd_orgs(tcrm::Application& app) {
     for (const auto& org : app.registry().all()) {
-        std::shared_lock<std::shared_mutex> lock(org->mutex());
+        tcrm::engine::OrgReadLock lock(*org);
         std::cout << org->id() << "  " << (org->active() ? "active  " : "disabled") << "  " << org->users.size()
                   << " users  " << org->name() << "\n";
     }
@@ -68,7 +69,7 @@ int cmd_orgs(tcrm::Application& app) {
 int cmd_users(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     for (const auto& u : org->users.all()) {
         const tcrm::security::Profile* p = org->profiles.find(u.profile_id);
         std::cout << u.id << "  " << u.username << "  " << u.full_name() << "  " << (p ? p->name : "?")
@@ -80,7 +81,7 @@ int cmd_users(tcrm::Application& app, const std::string& org_id) {
 int cmd_export(tcrm::Application& app, const std::string& org_id, const std::string& object, const std::string& file) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     const tcrm::meta::ObjectDef* obj = org->schema.object(object);
     if (obj == nullptr) return fail("no such object " + object);
     std::ostringstream out;
@@ -152,7 +153,7 @@ struct CheckReport {
 int cmd_check(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     CheckReport report;
     for (const tcrm::meta::ObjectDef* obj : org->schema.objects()) {
         if (obj->name == "User") continue;
@@ -206,7 +207,7 @@ int cmd_check(tcrm::Application& app, const std::string& org_id) {
 int cmd_rebuild_indexes(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::unique_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgWriteLock lock(*org);
     size_t rebuilt = 0;
     for (const tcrm::meta::ObjectDef* obj : org->schema.objects()) {
         tcrm::storage::Table& t = org->db.table(obj->name);
@@ -226,7 +227,7 @@ int cmd_reset_password(tcrm::Application& app, const std::string& username, cons
     if (!org) return fail("no such user " + username);
     std::string reason;
     if (!tcrm::auth::password_meets_policy(password, &reason)) return fail(reason);
-    std::unique_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgWriteLock lock(*org);
     tcrm::auth::User* u = org->users.find_by_username(username);
     if (u == nullptr) return fail("no such user " + username);
     tcrm::auth::set_password(u, password, app.registry().pbkdf2_iterations());
@@ -240,7 +241,7 @@ int cmd_reset_password(tcrm::Application& app, const std::string& username, cons
 int cmd_export_org(tcrm::Application& app, const std::string& org_id, const std::string& file) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     tcrm::json::Value doc = tcrm::json::Value::object();
     doc.set("orgId", org->id());
     doc.set("name", org->name());
