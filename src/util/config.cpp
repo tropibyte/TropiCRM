@@ -114,6 +114,9 @@ Config Config::defaults() {
     c.set("webhooks.timeout_ms", "5000");
     c.set("webhooks.max_attempts", "10");
     c.set("webhooks.allow_private_networks", "false");
+    c.set("data.archive_dir", "");
+    c.set("cdc.max_events", "10000");
+    c.set("cdc.retention_hours", "72");
     c.set("email.smtp_host", "");
     c.set("email.smtp_port", "25");
     c.set("email.smtp_username", "");

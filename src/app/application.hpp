@@ -21,6 +21,7 @@
 #include "query/executor.hpp"
 #include "services/audit.hpp"
 #include "services/bulk.hpp"
+#include "services/change_events.hpp"
 #include "services/files.hpp"
 #include "services/outbox.hpp"
 #include "services/search.hpp"
@@ -63,6 +64,7 @@ public:
     services::SmtpRelay* smtp() { return smtp_.get(); }
     services::AuditTrail& audit() { return audit_; }
     services::BulkService& bulk() { return *bulk_; }
+    services::ChangeEventService& changes() { return *changes_; }
     const Config& config() const { return config_; }
     const http::Router& router() const { return router_; }
 
@@ -82,6 +84,7 @@ private:
     services::Outbox outbox_;
     std::unique_ptr<services::SmtpRelay> smtp_;  // declared after outbox_: stopped first
     std::unique_ptr<services::WebhookService> webhooks_;
+    std::unique_ptr<services::ChangeEventService> changes_;
     services::HookFanout hooks_;
     std::unique_ptr<engine::RecordService> records_;
     std::unique_ptr<engine::ApprovalService> approvals_;

@@ -23,6 +23,8 @@ abbreviate that prefix to `…/`.
 * [Files](#files)
 * [Web-to-Lead and Web-to-Case](#web-to-lead-and-web-to-case)
 * [Email-to-Case](#email-to-case)
+* [Metadata deploys](#metadata-deploys)
+* [Change data capture](#change-data-capture)
 * [Audit, recent items and health](#audit-recent-items-and-health)
 * [Platform administration](#platform-administration)
 
@@ -990,6 +992,93 @@ with it.
 
 Set `email.reply_to` to the support address so customers' replies come back
 through the gateway.
+
+---
+
+## Metadata deploys
+
+Move configuration between orgs (a sandbox to production) or keep it in
+version control. A package holds custom objects and fields, validation,
+workflow and assignment rules, sharing defaults and profiles, with no org
+ids: rules are matched by object and name, users by username, profiles by
+name.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/metadata` | The org's package. Needs View Setup. |
+| `POST …/tooling/metadata/diff` | `{"package": …, "allowDestructive"?: false}`: what a deploy would change, without changing anything. |
+| `POST …/tooling/metadata/deploy` | `{"package": …, "checkOnly"?: false, "allowDestructive"?: false}`: applies it. Needs Customize Application, and Manage Users when it includes profiles. |
+
+```json
+{
+  "version": 1,
+  "objects": [
+    {"name": "Invoice__c", "custom": true, "label": "Invoice", "sharingModel": "PublicRead",
+     "fields": [{"name": "Total__c", "label": "Total", "type": "currency"}]},
+    {"name": "Account", "custom": false, "fields": [{"name": "Tier__c", "type": "picklist", "picklistValues": […]}]}
+  ],
+  "validationRules": [{"object": "Invoice__c", "name": "No negatives", "errorConditionFormula": "Total__c < 0", "errorMessage": "…"}],
+  "workflowRules": [{"object": "Account", "name": "…", "actions": [{"type": "EmailAlert", "recipient": "user:ops@example.com"}]}],
+  "assignmentRules": [{"object": "Case", "name": "…", "criteria": "true", "userNames": ["agent@example.com"]}],
+  "sharingDefaults": {"Invoice__c": "PublicRead"},
+  "profiles": [{"name": "Support Agent", "objectPermissions": {"Case": {"read": true, "edit": true}}}]
+}
+```
+
+Both answer `{"changes": [{"type", "name", "action", "detail"}], "summary":
+{"create", "update", "delete"}}`. Only the sections present are compared:
+leave one out to leave it alone. Missing objects, fields, rules and
+profiles are created; differing ones updated. A field's label, help text,
+description, picklist values, length, required, unique, external ID,
+history tracking and default can change; its type, reference, formula or
+roll-up definition can't (that fails with `CANNOT_MODIFY`: delete the field
+and deploy it again). With `allowDestructive`, custom fields of the listed
+objects and rules of the listed kinds that the package doesn't have are
+deleted; objects and profiles never are.
+
+A deploy is all or nothing: if any component fails, the response names it
+(`"validationRule Invoice__c.No negatives: …"`) and nothing is changed.
+`checkOnly` applies everything, so each component is checked against the
+ones before it, then rolls it all back.
+
+---
+
+## Change data capture
+
+Choose objects with `PUT …/tooling/changeDataCapture`
+`{"entities": ["Account", "Contact"]}` (`GET` shows them). From then on,
+every committed create, update, delete and undelete of their records is an
+event:
+
+```json
+{
+  "replayId": 1042,
+  "entityName": "Account",
+  "changeType": "UPDATE",
+  "recordId": "001…",
+  "changedFields": ["Name", "Industry", "LastModifiedDate", "SystemModstamp"],
+  "fields": {"Name": "Acme 2", "Industry": null, "LastModifiedDate": "…", "SystemModstamp": "…"},
+  "commitTimestamp": "2026-12-04T15:02:11.000Z",
+  "commitUser": "005…"
+}
+```
+
+`fields` holds the new values of the changed fields (`null` for a cleared
+one): all of them for `CREATE` and `UNDELETE`, none for `DELETE`. A
+rolled-back change is never an event.
+
+### `GET …/cdc/events?replayId=<id>&limit=200&entities=Account&wait=20`
+
+Events after `replayId`, oldest first, at most `limit` (1–2000), with
+`earliestReplayId` and `latestReplayId`. `replayId=-1` (the default) starts
+from now on; `-2` from the oldest event kept. `wait` (0–25 seconds) holds
+the request until an event arrives: a long poll. Store the last replay id
+you processed and pass it next time: replay ids only grow, and survive
+restarts. Events are kept for `cdc.retention_hours` (72) up to
+`cdc.max_events` (10,000) per org; asking from further back answers `410
+REPLAY_ID_UNAVAILABLE`, and the reader should resynchronize (a query) and
+continue from `-1`. Reading needs View All Data, since events carry field
+values regardless of sharing.
 
 ---
 

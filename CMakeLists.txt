@@ -76,6 +76,7 @@ add_library(tropicrm_core STATIC
     src/engine/approvals.cpp
     src/engine/behaviors.cpp
     src/engine/commerce.cpp
+    src/engine/restore.cpp
     src/engine/forecast.cpp
     src/engine/formula_context.cpp
     src/engine/lead_convert.cpp
@@ -92,6 +93,7 @@ add_library(tropicrm_core STATIC
     src/services/report_subscriptions.cpp
     src/services/smtp.cpp
     src/services/email_to_case.cpp
+    src/services/change_events.cpp
     src/services/recent.cpp
     src/services/reports.cpp
     src/services/search.cpp
@@ -104,6 +106,8 @@ add_library(tropicrm_core STATIC
     src/api/bulk_routes.cpp
     src/api/commerce_routes.cpp
     src/api/email_routes.cpp
+    src/api/metadata_routes.cpp
+    src/api/cdc_routes.cpp
     src/api/helpers.cpp
     src/api/misc_routes.cpp
     src/api/process_routes.cpp

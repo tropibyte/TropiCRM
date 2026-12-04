@@ -18,6 +18,7 @@
 #include "query/executor.hpp"
 #include "services/audit.hpp"
 #include "services/bulk.hpp"
+#include "services/change_events.hpp"
 #include "services/files.hpp"
 #include "services/outbox.hpp"
 #include "services/recent.hpp"
@@ -57,6 +58,7 @@ struct ApiContext {
     services::AuditTrail& audit;
     Metrics& metrics;
     services::RecentItems& recent;
+    services::ChangeEventService& changes;
 };
 
 /// Records a setup change in the audit trail.
@@ -118,5 +120,7 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx);
 void register_setup_routes(http::Router& r, ApiContext& ctx);
 void register_commerce_routes(http::Router& r, ApiContext& ctx);
 void register_email_routes(http::Router& r, ApiContext& ctx);
+void register_metadata_routes(http::Router& r, ApiContext& ctx);
+void register_cdc_routes(http::Router& r, ApiContext& ctx);
 
 }  // namespace tcrm::api

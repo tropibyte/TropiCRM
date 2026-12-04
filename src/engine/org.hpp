@@ -207,10 +207,17 @@ public:
     /// before load().
     void set_sync_writes(bool on) { sync_writes_ = on; }
 
+    /// With a root, each org's snapshots archive its log under
+    /// <root>/<org id> (Database::set_archive_dir). Set before load().
+    void set_archive_root(std::string root) { archive_root_ = std::move(root); }
+    std::string archive_dir(const std::string& org_id) const;
+
     uint32_t pbkdf2_iterations() const { return iterations_; }
 
-private:
+    /// An org's data directory (empty for an in-memory registry).
     std::string org_dir(const std::string& id) const;
+
+private:
 
     std::string root_;
     uint32_t iterations_;
@@ -219,6 +226,7 @@ private:
     std::unordered_map<std::string, std::string> usernames_;  // lowercase username -> org id
     uint64_t next_pod_ = 1;
     bool sync_writes_ = true;
+    std::string archive_root_;
     ids::Generator org_ids_{"00", 1};
 };
 

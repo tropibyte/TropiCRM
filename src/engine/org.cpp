@@ -565,6 +565,11 @@ std::string OrgRegistry::org_dir(const std::string& id) const {
     return (fs::path(root_) / "orgs" / id).string();
 }
 
+std::string OrgRegistry::archive_dir(const std::string& id) const {
+    if (archive_root_.empty() || root_.empty()) return {};
+    return (fs::path(archive_root_) / id).string();
+}
+
 bool OrgRegistry::load(std::string* error) {
     if (root_.empty()) return true;
     const fs::path dir = fs::path(root_) / "orgs";
@@ -583,6 +588,7 @@ bool OrgRegistry::load(std::string* error) {
         const std::string pod = id.size() >= 5 ? id.substr(3, 2) : "00";
         auto org = std::make_shared<Org>(id, "", pod, org_dir(id));
         org->db.set_sync_writes(sync_writes_);
+        org->db.set_archive_dir(archive_dir(id));
         bool is_new = false;
         std::string err;
         if (!org->open(&err, &is_new)) {
@@ -633,6 +639,7 @@ std::shared_ptr<Org> OrgRegistry::create(const NewOrg& spec) {
     try {
         org = std::make_shared<Org>(id, name, pod, org_dir(id));
         org->db.set_sync_writes(sync_writes_);
+        org->db.set_archive_dir(archive_dir(id));
         bool is_new = false;
         std::string err;
         if (!org->open(&err, &is_new)) throw errors::internal("cannot create org storage: " + err);

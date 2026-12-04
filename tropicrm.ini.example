@@ -35,6 +35,13 @@ dir = ./data
 sync_writes = true
 # Compact an org's write-ahead log into a snapshot after this many entries.
 snapshot_every = 5000
+# Point-in-time recovery: before each snapshot empties an org's log, the log
+# is copied to <archive_dir>/<org id>/, followed by the new snapshot as a
+# base. tropicrm-admin restore and restore-records rebuild an org, or some
+# of its records, as they were at any moment since. Put it on another disk
+# or a mounted backup volume; prune old files there to your retention
+# (keep each base with the logs numbered from it onwards). Empty: off.
+archive_dir =
 
 [auth]
 token_ttl_seconds = 7200
@@ -82,6 +89,12 @@ timeout_ms = 10000
 # starting at retry_base_ms; permanent refusals (5xx) are not.
 max_attempts = 5
 retry_base_ms = 30000
+
+[cdc]
+# Change data capture events kept per org for readers of /cdc/events, and
+# for how long. A reader further behind gets 410 and must resynchronize.
+max_events = 10000
+retention_hours = 72
 
 [cors]
 # Comma-separated list of origins allowed to call the API from a browser

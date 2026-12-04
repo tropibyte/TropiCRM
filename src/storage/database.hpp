@@ -88,6 +88,39 @@ public:
     /// The metadata keys changed after `savepoint`.
     std::set<std::string> config_changed_since(size_t savepoint) const;
 
+    /// With an archive directory, every snapshot first copies the log it is
+    /// about to empty into the archive, followed by the new snapshot as a
+    /// base: together they hold every committed change, so the org can be
+    /// rebuilt as it was at any moment since archiving began
+    /// (restore_point_in_time). Set before open().
+    void set_archive_dir(std::string dir) { archive_dir_ = std::move(dir); }
+    const std::string& archive_dir() const { return archive_dir_; }
+
+    /// The log sequence number of the last change (every log entry carries
+    /// one, and every snapshot the number it covers).
+    uint64_t lsn() const { return lsn_; }
+
+    struct RestoreInfo {
+        uint64_t base_seq = 0;      // the archived base the restore started from
+        int64_t base_time = 0;      // when that base was taken
+        size_t transactions = 0;    // committed transactions (and single changes) replayed
+        int64_t last_change = 0;    // commit time of the last one applied
+        bool used_live_log = false;
+    };
+
+    /// Rebuilds, into this (empty, in-memory) database, the state as of
+    /// `to_ms` from the archive in `archive_dir`, continuing with the live
+    /// log in `live_dir` (the org's data directory; may be empty) for
+    /// changes not archived yet. A transaction belongs to the moment it
+    /// committed. False if no base is older than `to_ms`.
+    bool restore_point_in_time(const std::string& archive_dir, const std::string& live_dir, int64_t to_ms,
+                               RestoreInfo* info, std::string* error);
+
+    /// Writes this database's state as a snapshot into `dir` (creating it),
+    /// with an empty log beside it: a data directory for the org that the
+    /// server can open.
+    bool write_to(const std::string& dir, std::string* error) const;
+
     uint64_t log_entries() const { return wal_.entries(); }
     /// Roughly how much record data is stored. Kept up to date on every put
     /// and erase, so it's cheap enough to check on every write.
@@ -105,7 +138,16 @@ private:
     std::string snapshot_path() const;
     std::string wal_path() const;
 
+    /// Writes every entry of the current state, as snapshot lines, to `f`.
+    bool write_state(std::FILE* f) const;
+    /// Copies the log into the archive and returns the base number the new
+    /// snapshot will get (see snapshot()).
+    bool archive_log(uint64_t* next_base, std::string* error);
+    bool archive_base(uint64_t seq, std::string* error);
+
     std::string dir_;
+    std::string archive_dir_;
+    uint64_t lsn_ = 0;
     std::map<std::string, Table> tables_;
     std::map<std::string, json::Value> meta_;
     Wal wal_;
@@ -119,7 +161,7 @@ private:
     void log_marker(const char* state, bool force_to_disk);
     /// Appends a change to the log (inside a transaction, after its begin
     /// marker and without forcing it to disk).
-    void log_entry(const json::Value& e);
+    void log_entry(json::Value e);
     /// Restores undo_ entries after `savepoint`, newest first. With
     /// `log_changes`, also logs each restoring change.
     void undo_to(size_t savepoint, bool log_changes);

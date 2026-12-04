@@ -162,6 +162,7 @@ reference; a change that adds shared state should add a row here.
 | `CursorStore::mu_` | `cursors_`. | |
 | `Outbox::mu_` | `messages_` (a bounded queue per org), including each message's delivery `status`. | `send()` hands the message to the relay after releasing it. |
 | `SmtpRelay::mu_` + `cv_`, `idle_cv_` | `pending_`, `in_flight_`, `stopping_`. | Released during the SMTP dialogue and before reporting a status to the outbox. |
+| `ChangeEventService::mu_` + `cv_` | `streams_` (each org's kept events, next replay id and `changes.log`), `stopping_`. | Taken under the org lock by the record hook; readers take it alone and wait on `cv_` without any org lock. |
 | `AuditTrail::mu_` | `entries_`. | |
 | `RecentItems::mu_` | `items_`. | |
 | `FileStore::mu_` | The in-memory file map (no data directory). | Files on disk have unique paths per attachment. |
@@ -200,7 +201,7 @@ otherwise a waiter can miss the wakeup.
 Locks are taken outer to inner, never the other way round:
 
 1. **At most one `Org::mu_` at a time.** Code that visits several orgs (API-key lookup, snapshots, the recycle-bin purge, `/metrics`, search rebuilds) locks them one after another. A transaction holds its org's lock throughout, so inside one, `OrgReadLock`/`OrgWriteLock` on that org are no-ops, and on any other org they throw instead of risking a deadlock. That's why a composite's subrequests reuse the caller's principal instead of authenticating again (an API-key lookup locks every org).
-2. **`Org::mu_` can be held while taking:** `OrgRegistry::mu_` (creating a user), `TokenService::mu_` (issuing or revoking tokens), `SearchService::mu_`, `WebhookService::mu_`, `Outbox::mu_` and `SmtpRelay::mu_` (through `RecordHooks`), `AuditTrail::mu_`, `CursorStore::mu_` (a query opening a cursor) and `LruCache::mu_` (describe and formula caches).
+2. **`Org::mu_` can be held while taking:** `OrgRegistry::mu_` (creating a user), `TokenService::mu_` (issuing or revoking tokens), `SearchService::mu_`, `WebhookService::mu_`, `Outbox::mu_`, `SmtpRelay::mu_` and `ChangeEventService::mu_` (through `RecordHooks`), `AuditTrail::mu_`, `CursorStore::mu_` (a query opening a cursor) and `LruCache::mu_` (describe and formula caches).
 3. **No other nesting among service locks.** While holding any lock from step 2, or `Authenticator::mu_`, `BulkService::mu_`, `RateLimiter::mu_`, `RecentItems::mu_`, `FileStore::mu_`, `ThreadPool::mu_`, `Server::connections_mu_` or `Application::maintenance_mu_`, code takes no other lock except `Logger::mu_`. In particular it never takes an org lock or calls into `RecordService` while holding one of these: `BulkService` releases its lock before every record operation, and the webhook worker before every delivery.
 4. **`Logger::mu_` is innermost.** Anything may log while holding its own lock; the logger takes no other lock.
 
@@ -372,6 +373,20 @@ due entries off in one transaction and runs each under its own savepoint as
 the record's owner, re-checking the criteria first, so one failing action
 is logged and rolled back without stopping the rest.
 
+## Metadata deploys (`src/api/metadata_routes.cpp`)
+
+A package is the org's configuration with every org-specific id replaced
+by a name: rules are matched by object and name, users by username,
+profiles by name. Diff and deploy run the same walk over the package
+(objects, then plain fields, formula fields and roll-ups, sharing
+defaults, rules, profiles), so a diff lists exactly what a deploy does.
+Rules go through the same checks as the setup endpoints
+(`api/tooling_checks.hpp`). A deploy runs in the request's transaction:
+every component saves its configuration entry as it goes, and if one
+fails, the rollback restores those entries and reloads them, so the org is
+untouched. `checkOnly` applies everything inside a savepoint (so each
+component is checked against the ones before it) and rolls that back.
+
 ## Quote-to-cash (`src/engine/commerce.*`)
 
 Price books, quotes, orders and contracts are standard objects. Their field
@@ -417,6 +432,7 @@ Each org has a `Database` under `<data.dir>/orgs/<orgId>/`:
 orgs/00D5g00000AbCdE/
   snapshot.jsonl   # full image of every table and metadata entry
   wal.log          # changes since the snapshot
+  changes.log      # change data capture events kept for readers
   files/           # attachment bodies
 ```
 
@@ -438,6 +454,27 @@ to `snapshot.jsonl.tmp`, forces it to disk, renames it over
 `snapshot.jsonl` and only then truncates the log, so a crash at any point
 leaves a complete snapshot and log.
 
+A snapshot with an empty log is a no-op (an idle org's shutdown snapshot
+writes nothing). Every log entry carries a log sequence number (`lsn`) and a time (`ts`),
+and a snapshot's first line records the number it covers. On startup,
+entries the snapshot already holds are skipped by number (they remain if
+the server stopped between writing a snapshot and truncating the log).
+
+With `data.archive_dir`, a snapshot first copies the log into
+`<archive_dir>/<org id>/<n>.wal.log` and afterwards the new snapshot as
+`<n+1>.base.jsonl` (the first time, the state the log builds on becomes
+base 0), each through a temporary file that is synced and renamed. If
+archiving fails the snapshot fails and the log is kept, so nothing reaches
+the truncation that the archive lacks. `Database::restore_point_in_time`
+loads the newest base taken at or before the target time, then replays the
+archived logs from it and the live log in order, skipping entries by
+number that it has already seen, applying each transaction at its commit
+marker and stopping at the first commit after the target. A transaction is
+in the restored state exactly when its commit was logged by then.
+`engine::restore_records` writes chosen records of that copy back into the
+live org in one transaction, through the usual roll-up and record-event
+paths.
+
 `Table` keeps records in memory, keyed by ID, with optional unique and
 secondary indexes on individual fields. The whole working set lives in
 memory; the log and snapshots make it durable.
@@ -458,6 +495,7 @@ is what the tests use.
 | `Outbox` | Outgoing email (password resets, alerts, template sends, subscriptions, case replies), kept for inspection with each message's delivery status. |
 | `SmtpRelay` | Delivers the outbox through an SMTP relay on a worker thread: EHLO, optional AUTH PLAIN (loopback only unless allowed), base64 UTF-8 bodies, RFC 2047 subjects, CR/LF stripped from header values; 4xx and network errors retried with doubling delays, 5xx final. |
 | `ReportSubscriptions` | Schedules in the org's time zone. Due subscriptions are run outside the org lock, once per recipient *as that recipient*, so an email never holds rows its reader couldn't see; then the next run is recorded. |
+| `ChangeEventService` | Change data capture. A record hook (so only committed changes, in commit order) that turns saves, deletes and undeletes of the objects selected in the org metadata entry `changeDataCapture` into events with per-org replay ids. Kept in memory (`cdc.max_events`, `cdc.retention_hours`; the newest event always stays to carry the numbering) and appended unsynced to the org's `changes.log`, which is reloaded at startup and rewritten when it grows to twice the kept events. Readers wait on a condition variable for long polls. |
 | `EmailToCase` | A MIME parser (multipart, base64, quoted-printable, RFC 2047, Latin-1, HTML to text) and the intake: gateway token check, de-duplication by Message-ID, threading by HMAC-keyed thread token or `In-Reply-To`/`References`, then the case and `EmailMessage` saved in one transaction. Auto-replies that answer no case are dropped to avoid mail loops. |
 | `Templates` | Email templates with `{!Field}` merge fields. |
 | `AuditTrail` | Setup changes, kept per org in a bounded ring. |

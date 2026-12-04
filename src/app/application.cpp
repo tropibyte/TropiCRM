@@ -118,6 +118,7 @@ bool Application::init(std::string* error) {
     }
     registry_ = std::make_unique<engine::OrgRegistry>(data_dir, iterations);
     registry_->set_sync_writes(config_.get_bool("data.sync_writes", true));
+    registry_->set_archive_root(config_.get("data.archive_dir"));
     if (!registry_->load(error)) return false;
 
     const std::string key = load_or_create_signing_key(error);
@@ -152,9 +153,15 @@ bool Application::init(std::string* error) {
         smtp_->start();
         log::info("app", "delivering mail through ", host, ":", smtp.port);
     }
+    services::ChangeEventSettings cdc;
+    cdc.max_events = static_cast<size_t>(std::max<int64_t>(1, config_.get_int("cdc.max_events", 10000)));
+    cdc.retention_hours = std::max<int64_t>(1, config_.get_int("cdc.retention_hours", 72));
+    changes_ = std::make_unique<services::ChangeEventService>(cdc);
+    for (const auto& org : registry_->all()) changes_->load(*org);
     hooks_.add(&search_);
     hooks_.add(webhooks_.get());
     hooks_.add(&outbox_);
+    hooks_.add(changes_.get());
     records_ = std::make_unique<engine::RecordService>(&hooks_);
     approvals_ = std::make_unique<engine::ApprovalService>(*records_);
     bulk_ = std::make_unique<services::BulkService>(*records_, 2);
@@ -176,7 +183,7 @@ bool Application::init(std::string* error) {
                                                                 *files_, outbox_, cursors_, *tokens_, *auth_,
                                                                 describe_cache_, config_, router_,
                                                                 timeutil::now_ms(), *approvals_, audit_,
-                                                                metrics_, recent_});
+                                                                metrics_, recent_, *changes_});
     api::register_auth_routes(router_, *ctx_);
     api::register_sobject_routes(router_, *ctx_);
     api::register_query_routes(router_, *ctx_);
@@ -193,6 +200,8 @@ bool Application::init(std::string* error) {
     api::register_setup_routes(router_, *ctx_);
     api::register_commerce_routes(router_, *ctx_);
     api::register_email_routes(router_, *ctx_);
+    api::register_metadata_routes(router_, *ctx_);
+    api::register_cdc_routes(router_, *ctx_);
 
     for (const auto& org : registry_->all()) search_.rebuild(*org);
     webhooks_->start();
@@ -371,6 +380,9 @@ void Application::shutdown() {
     }
     maintenance_cv_.notify_all();
     if (maintenance_.joinable()) maintenance_.join();
+    // Wakes requests waiting for change events, so the server's workers
+    // can finish.
+    if (changes_) changes_->stop();
     if (server_) server_->stop();
     if (bulk_) bulk_->stop();
     if (webhooks_) webhooks_->stop();

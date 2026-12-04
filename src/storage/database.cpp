@@ -16,6 +16,7 @@
 #endif
 
 #include "util/log.hpp"
+#include "util/strutil.hpp"
 #include "util/time.hpp"
 
 namespace fs = std::filesystem;
@@ -44,6 +45,62 @@ void sync_directory(const std::string& dir) {
 #else
     (void)dir;
 #endif
+}
+
+/// Copies `src` to `dst` so that `dst` is either absent, the old file, or a
+/// complete durable copy: through a temporary file, fsynced, then renamed.
+bool copy_durably(const std::string& src, const std::string& dst, std::string* error) {
+    const std::string tmp = dst + ".tmp";
+    std::error_code ec;
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (error) *error = "cannot copy " + src + " to " + tmp + ": " + ec.message();
+        return false;
+    }
+    std::FILE* f = std::fopen(tmp.c_str(), "ab");
+    const bool synced = f != nullptr && sync_file(f);
+    if (f != nullptr) std::fclose(f);
+    if (!synced) {
+        fs::remove(tmp, ec);
+        if (error) *error = "cannot sync " + tmp;
+        return false;
+    }
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        if (error) *error = "cannot rename " + tmp + ": " + ec.message();
+        return false;
+    }
+    sync_directory(fs::path(dst).parent_path().string());
+    return true;
+}
+
+std::string archive_name(uint64_t seq, const char* kind) {
+    return str::zero_pad(static_cast<int64_t>(seq), 10) + kind;
+}
+
+/// The archive's files of one kind by number ("0000000003.base.jsonl" -> 3).
+std::map<uint64_t, std::string> archived(const std::string& dir, std::string_view suffix) {
+    std::map<uint64_t, std::string> out;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() != 10 + suffix.size() || !str::iends_with(name, suffix)) continue;
+        int64_t seq = 0;
+        if (!str::parse_int64(std::string_view(name).substr(0, 10), &seq) || seq < 0) continue;
+        out[static_cast<uint64_t>(seq)] = entry.path().string();
+    }
+    return out;
+}
+
+/// A base's first line says when it was taken; older snapshots don't.
+int64_t base_time(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string line;
+    if (!std::getline(in, line)) return 0;
+    json::Value v;
+    if (!json::try_parse(line, &v) || v.get_string("op") != "lsn") return 0;
+    return v.get_int("ts");
 }
 
 }  // namespace
@@ -177,7 +234,15 @@ bool Database::open(std::string* error) {
     // mid-transaction), discards them.
     std::vector<json::Value> pending;
     bool in_transaction = false;
+    // Entries the snapshot already holds (it was written, then the server
+    // stopped before emptying the log) are skipped by sequence number.
+    const uint64_t snapshot_lsn = lsn_;
     auto replay_one = [&](const json::Value& e) {
+        const int64_t entry_lsn = e.get_int("lsn", 0);
+        if (entry_lsn > 0) {
+            if (static_cast<uint64_t>(entry_lsn) <= snapshot_lsn) return;
+            lsn_ = std::max(lsn_, static_cast<uint64_t>(entry_lsn));
+        }
         if (e.get_string("op") == "txn") {
             const std::string state = e.get_string("state");
             if (state == "commit" && in_transaction) {
@@ -341,12 +406,18 @@ void Database::log_marker(const char* state, bool force_to_disk) {
     json::Value e = json::Value::object();
     e.set("op", "txn");
     e.set("state", state);
+    // Every entry is numbered and timed: the number lets a replay skip what
+    // a snapshot already holds, the time lets a restore stop at a moment.
+    e.set("lsn", ++lsn_);
+    e.set("ts", timeutil::now_ms());
     if (!wal_.append(e, force_to_disk)) log::error("storage", dir_, ": log append failed");
 }
 
-void Database::log_entry(const json::Value& e) {
+void Database::log_entry(json::Value e) {
     if (!persistent() || replaying_) return;
     log_begin_if_needed();
+    e.set("lsn", ++lsn_);
+    e.set("ts", timeutil::now_ms());
     // Inside a transaction the commit marker forces everything to disk.
     if (!wal_.append(e, !txn_)) log::error("storage", dir_, ": log append failed");
 }
@@ -363,7 +434,9 @@ bool Database::apply_checked(const json::Value& entry, std::string* error) {
 
 void Database::apply(const json::Value& entry) {
     const std::string op = entry.get_string("op");
-    if (op == "put") {
+    if (op == "lsn") {
+        lsn_ = static_cast<uint64_t>(std::max<int64_t>(0, entry.get_int("value")));
+    } else if (op == "put") {
         store(record_from_json(entry.at("record")));
     } else if (op == "erase") {
         remove(entry.get_string("object"), entry.get_string("id"));
@@ -421,30 +494,19 @@ const json::Value* Database::meta(const std::string& key) const {
     return it == meta_.end() ? nullptr : &it->second;
 }
 
-bool Database::snapshot(std::string* error) {
-    if (txn_) {
-        if (error) *error = "can't snapshot during a transaction";
-        return false;
-    }
-    if (!persistent()) return true;
-    // Write the new snapshot beside the old one, make it durable, then
-    // rename it into place and only then empty the log. A crash at any
-    // point leaves either the old snapshot with the full log, or the new
-    // snapshot with a log whose entries it already contains (replaying those
-    // is harmless: each sets or deletes a whole value). Rewriting the file
-    // in place lost everything but the log if it was cut short.
-    const std::string tmp = snapshot_path() + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (f == nullptr) {
-        if (error) *error = "cannot write " + tmp;
-        return false;
-    }
+bool Database::write_state(std::FILE* f) const {
     bool ok = true;
     auto write = [&](const json::Value& e) {
         if (!ok) return;
         const std::string line = e.dump() + "\n";
         ok = std::fwrite(line.data(), 1, line.size(), f) == line.size();
     };
+    // First: the log position and time this state corresponds to.
+    json::Value head = json::Value::object();
+    head.set("op", "lsn");
+    head.set("value", lsn_);
+    head.set("ts", timeutil::now_ms());
+    write(head);
     for (const auto& [key, value] : meta_) {
         json::Value e = json::Value::object();
         e.set("op", "meta");
@@ -460,6 +522,84 @@ bool Database::snapshot(std::string* error) {
             write(e);
         }
     }
+    return ok;
+}
+
+bool Database::archive_log(uint64_t* next_base, std::string* error) {
+    std::error_code ec;
+    fs::create_directories(archive_dir_, ec);
+    if (ec) {
+        if (error) *error = "cannot create archive " + archive_dir_ + ": " + ec.message();
+        return false;
+    }
+    const std::map<uint64_t, std::string> bases = archived(archive_dir_, ".base.jsonl");
+    uint64_t seq = 0;
+    if (bases.empty()) {
+        // Archiving starts here: the state the current log builds on (the
+        // last snapshot, or nothing) is base 0.
+        const std::string base0 = (fs::path(archive_dir_) / archive_name(0, ".base.jsonl")).string();
+        if (fs::exists(snapshot_path())) {
+            if (!copy_durably(snapshot_path(), base0, error)) return false;
+        } else {
+            std::FILE* f = std::fopen((base0 + ".tmp").c_str(), "wb");
+            const std::string line = "{\"op\":\"lsn\",\"value\":0,\"ts\":0}\n";
+            const bool ok = f != nullptr && std::fwrite(line.data(), 1, line.size(), f) == line.size() && sync_file(f);
+            if (f != nullptr) std::fclose(f);
+            fs::rename(base0 + ".tmp", base0, ec);
+            if (!ok || ec) {
+                if (error) *error = "cannot write " + base0;
+                return false;
+            }
+        }
+    } else {
+        seq = bases.rbegin()->first;
+    }
+    // The log since base `seq`. After a crash between archiving and
+    // emptying the log this rewrites the same segment with a longer log.
+    if (fs::exists(wal_path())) {
+        if (!copy_durably(wal_path(), (fs::path(archive_dir_) / archive_name(seq, ".wal.log")).string(), error)) {
+            return false;
+        }
+    }
+    *next_base = seq + 1;
+    return true;
+}
+
+bool Database::archive_base(uint64_t seq, std::string* error) {
+    return copy_durably(snapshot_path(), (fs::path(archive_dir_) / archive_name(seq, ".base.jsonl")).string(), error);
+}
+
+bool Database::snapshot(std::string* error) {
+    if (txn_) {
+        if (error) *error = "can't snapshot during a transaction";
+        return false;
+    }
+    if (!persistent()) return true;
+    // Nothing logged since the last snapshot: it's already current (and an
+    // idle org's shutdown snapshot adds nothing to the archive).
+    {
+        std::error_code ec;
+        if (fs::exists(snapshot_path(), ec) && fs::exists(wal_path(), ec) && fs::file_size(wal_path(), ec) == 0 && !ec) {
+            return true;
+        }
+    }
+    // Archive first: if that fails the log is kept, so nothing is lost to
+    // the archive, and the next snapshot tries again.
+    uint64_t next_base = 0;
+    if (!archive_dir_.empty() && !archive_log(&next_base, error)) return false;
+    // Write the new snapshot beside the old one, make it durable, then
+    // rename it into place and only then empty the log. A crash at any
+    // point leaves either the old snapshot with the full log, or the new
+    // snapshot with a log whose entries it already contains (open() skips
+    // those by sequence number). Rewriting the file in place lost
+    // everything but the log if it was cut short.
+    const std::string tmp = snapshot_path() + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        if (error) *error = "cannot write " + tmp;
+        return false;
+    }
+    bool ok = write_state(f);
     ok = sync_file(f) && ok;
     ok = std::fclose(f) == 0 && ok;
     std::error_code ec;
@@ -475,7 +615,137 @@ bool Database::snapshot(std::string* error) {
         return false;
     }
     sync_directory(dir_);
+    if (!archive_dir_.empty() && !archive_base(next_base, error)) return false;
     return wal_.reset(error);
+}
+
+bool Database::write_to(const std::string& dir, std::string* error) const {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        if (error) *error = "cannot create " + dir + ": " + ec.message();
+        return false;
+    }
+    const std::string path = (fs::path(dir) / "snapshot.jsonl").string();
+    std::FILE* f = std::fopen((path + ".tmp").c_str(), "wb");
+    if (f == nullptr) {
+        if (error) *error = "cannot write " + path;
+        return false;
+    }
+    bool ok = write_state(f);
+    ok = sync_file(f) && ok;
+    ok = std::fclose(f) == 0 && ok;
+    fs::rename(path + ".tmp", path, ec);
+    if (!ok || ec) {
+        if (error) *error = "cannot write " + path;
+        return false;
+    }
+    std::ofstream((fs::path(dir) / "wal.log").string(), std::ios::binary | std::ios::trunc);
+    sync_directory(dir);
+    return true;
+}
+
+bool Database::restore_point_in_time(const std::string& archive_dir, const std::string& live_dir, int64_t to_ms,
+                                     RestoreInfo* info, std::string* error) {
+    RestoreInfo local;
+    const std::map<uint64_t, std::string> bases = archived(archive_dir, ".base.jsonl");
+    // The newest base taken at or before the moment.
+    const std::string* base_path = nullptr;
+    for (const auto& [seq, path] : bases) {
+        const int64_t taken = base_time(path);
+        if (taken > to_ms) break;
+        base_path = &path;
+        local.base_seq = seq;
+        local.base_time = taken;
+    }
+    if (base_path == nullptr) {
+        if (error) {
+            *error = bases.empty() ? "no archived base in " + archive_dir
+                                   : "the archive starts after " + timeutil::format_datetime(to_ms);
+        }
+        return false;
+    }
+    replaying_ = true;
+    {
+        std::ifstream in(*base_path, std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            json::Value entry;
+            std::string perr;
+            if (!json::try_parse(line, &entry, &perr) || !apply_checked(entry, &perr)) {
+                replaying_ = false;
+                if (error) *error = "damaged base " + *base_path + ": " + perr;
+                return false;
+            }
+        }
+    }
+    // Then the logs after it, in order, up to the first commit after the
+    // moment. Entries a base or an earlier log already holds are skipped.
+    std::vector<std::string> logs;
+    for (const auto& [seq, path] : archived(archive_dir, ".wal.log")) {
+        if (seq >= local.base_seq) logs.push_back(path);
+    }
+    if (!live_dir.empty() && fs::exists(fs::path(live_dir) / "wal.log")) {
+        logs.push_back((fs::path(live_dir) / "wal.log").string());
+        local.used_live_log = true;
+    }
+    uint64_t seen = lsn_;
+    bool stopped = false;
+    bool in_transaction = false;
+    std::vector<json::Value> pending;
+    std::string apply_error;
+    auto apply_one = [&](const json::Value& e) {
+        std::string perr;
+        if (!apply_checked(e, &perr) && apply_error.empty()) apply_error = perr;
+    };
+    auto replay_one = [&](const json::Value& e) {
+        if (stopped) return;
+        const int64_t entry_lsn = e.get_int("lsn", 0);
+        if (entry_lsn > 0) {
+            if (static_cast<uint64_t>(entry_lsn) <= seen) return;
+            seen = static_cast<uint64_t>(entry_lsn);
+        }
+        if (e.get_string("op") == "txn") {
+            const std::string state = e.get_string("state");
+            if (state == "commit" && in_transaction) {
+                if (e.get_int("ts") > to_ms) {
+                    stopped = true;
+                    return;
+                }
+                for (const json::Value& p : pending) apply_one(p);
+                ++local.transactions;
+                local.last_change = std::max(local.last_change, e.get_int("ts"));
+            }
+            pending.clear();
+            in_transaction = state == "begin";
+            return;
+        }
+        if (in_transaction) {
+            pending.push_back(e);
+            return;
+        }
+        if (e.get_int("ts") > to_ms) {
+            stopped = true;
+            return;
+        }
+        apply_one(e);
+        ++local.transactions;
+        local.last_change = std::max(local.last_change, e.get_int("ts"));
+    };
+    for (const std::string& path : logs) {
+        Wal::ReplayStats stats;
+        if (!Wal::replay(path, replay_one, &stats, error)) {
+            replaying_ = false;
+            return false;
+        }
+        if (stopped) break;
+    }
+    replaying_ = false;
+    lsn_ = seen;
+    if (!apply_error.empty()) log::warn("storage", "restore skipped a damaged entry: ", apply_error);
+    if (info) *info = local;
+    return true;
 }
 
 uint64_t Database::record_bytes(const Record& r) {

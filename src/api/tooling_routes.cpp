@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "api/context.hpp"
+#include "api/tooling_checks.hpp"
 #include "engine/formula_context.hpp"
 #include "formula/formula.hpp"
 #include "util/strutil.hpp"
@@ -15,6 +16,82 @@
 #include "engine/transaction.hpp"
 
 namespace tcrm::api {
+
+const meta::ObjectDef& require_object(const engine::Org& org, const std::string& name) {
+    const meta::ObjectDef* obj = org.schema.object(name);
+    if (obj == nullptr) throw errors::invalid_field("object", "Unknown object " + name);
+    return *obj;
+}
+
+void check_formula(const std::string& source, const std::string& field) {
+    try {
+        formula::Formula::compile(source);
+    } catch (const formula::FormulaError& e) {
+        throw errors::invalid_field(field, std::string("Formula syntax error: ") + e.what());
+    }
+}
+
+void validate_validation_rule(const engine::Org& org, engine::ValidationRule* rule) {
+    rule->object = require_object(org, rule->object).name;
+    if (rule->name.empty()) throw errors::invalid_field("name", "Rule name is required");
+    if (rule->error_message.empty()) throw errors::invalid_field("errorMessage", "An error message is required");
+    check_formula(rule->condition, "errorConditionFormula");
+}
+
+void validate_workflow_rule(const engine::Org& org, engine::WorkflowRule* rule) {
+    const meta::ObjectDef& obj = require_object(org, rule->object);
+    rule->object = obj.name;
+    if (rule->name.empty()) throw errors::invalid_field("name", "Rule name is required");
+    check_formula(rule->criteria, "criteria");
+    auto check_actions = [&](const std::vector<engine::WorkflowAction>& actions, const char* where) {
+        for (const engine::WorkflowAction& a : actions) {
+            if (a.type == engine::WorkflowAction::Type::FieldUpdate) {
+                const meta::FieldDef* f = obj.field(a.field);
+                if (f == nullptr || !f->is_createable()) {
+                    throw errors::invalid_field(where, "Can't update field " + a.field);
+                }
+                check_formula(a.value_formula, std::string(where) + ".value");
+            }
+        }
+    };
+    check_actions(rule->actions, "actions");
+    if (rule->time_triggers.empty()) return;
+    // As in Salesforce: a rule that fires on every edit would queue
+    // its time-based actions again and again.
+    if (rule->on_update && !rule->only_when_newly_true) {
+        throw errors::invalid_field("timeTriggers",
+                                    "Time-based actions need a rule that runs on create only, or with "
+                                    "onlyWhenNewlyTrue");
+    }
+    if (rule->time_triggers.size() > 10) throw errors::invalid_field("timeTriggers", "At most 10 time triggers");
+    for (engine::TimeTrigger& t : rule->time_triggers) {
+        if (std::abs(t.offset_days) > 3650 || std::abs(t.offset_hours) > 24 * 3650) {
+            throw errors::invalid_field("timeTriggers", "Offsets are limited to ten years");
+        }
+        if (!t.date_field.empty()) {
+            const meta::FieldDef* f = obj.field(t.date_field);
+            const meta::FieldType type = f ? f->value_type() : meta::FieldType::Text;
+            if (f == nullptr || (type != meta::FieldType::Date && type != meta::FieldType::DateTime)) {
+                throw errors::invalid_field("timeTriggers", "dateField must be a date or date/time field");
+            }
+            t.date_field = f->name;
+        }
+        if (t.actions.empty()) throw errors::invalid_field("timeTriggers", "A time trigger needs actions");
+        check_actions(t.actions, "timeTriggers.actions");
+    }
+}
+
+void validate_assignment_rule(const engine::Org& org, engine::AssignmentRule* rule) {
+    rule->object = require_object(org, rule->object).name;
+    if (rule->object != "Lead" && rule->object != "Case") {
+        throw errors::invalid_field("object", "Assignment rules apply to Leads and Cases");
+    }
+    check_formula(rule->criteria, "criteria");
+    for (const std::string& uid : rule->user_ids) {
+        if (org.users.find(uid) == nullptr) throw errors::invalid_field("userIds", "No such user " + uid);
+    }
+}
+
 namespace {
 
 void require_customize(const engine::Principal& who) {
@@ -34,13 +111,6 @@ bool is_builtin_profile(const std::string& id) {
     return false;
 }
 
-void check_formula(const std::string& source, const std::string& field) {
-    try {
-        formula::Formula::compile(source);
-    } catch (const formula::FormulaError& e) {
-        throw errors::invalid_field(field, std::string("Formula syntax error: ") + e.what());
-    }
-}
 
 /// Generic list/create/delete endpoints for rule collections.
 template <typename Rule, typename ToJson, typename FromJson, typename Validate>
@@ -91,11 +161,6 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
           }));
 }
 
-const meta::ObjectDef& require_object(const engine::Org& org, const std::string& name) {
-    const meta::ObjectDef* obj = org.schema.object(name);
-    if (obj == nullptr) throw errors::invalid_field("object", "Unknown object " + name);
-    return *obj;
-}
 
 }  // namespace
 
@@ -233,58 +298,12 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     rule_routes<engine::ValidationRule>(
         r, ctx, base + "/validationRules", "03d", &engine::AutomationConfig::validation_rules,
         engine::AutomationConfig::validation_rule_to_json, engine::AutomationConfig::validation_rule_from_json,
-        [](const engine::Org& org, engine::ValidationRule* rule) {
-            rule->object = require_object(org, rule->object).name;
-            if (rule->name.empty()) throw errors::invalid_field("name", "Rule name is required");
-            if (rule->error_message.empty()) throw errors::invalid_field("errorMessage", "An error message is required");
-            check_formula(rule->condition, "errorConditionFormula");
-        });
+        validate_validation_rule);
 
     rule_routes<engine::WorkflowRule>(
         r, ctx, base + "/workflowRules", "01Q", &engine::AutomationConfig::workflow_rules,
         engine::AutomationConfig::workflow_rule_to_json, engine::AutomationConfig::workflow_rule_from_json,
-        [](const engine::Org& org, engine::WorkflowRule* rule) {
-            const meta::ObjectDef& obj = require_object(org, rule->object);
-            rule->object = obj.name;
-            if (rule->name.empty()) throw errors::invalid_field("name", "Rule name is required");
-            check_formula(rule->criteria, "criteria");
-            auto check_actions = [&](const std::vector<engine::WorkflowAction>& actions, const char* where) {
-                for (const engine::WorkflowAction& a : actions) {
-                    if (a.type == engine::WorkflowAction::Type::FieldUpdate) {
-                        const meta::FieldDef* f = obj.field(a.field);
-                        if (f == nullptr || !f->is_createable()) {
-                            throw errors::invalid_field(where, "Can't update field " + a.field);
-                        }
-                        check_formula(a.value_formula, std::string(where) + ".value");
-                    }
-                }
-            };
-            check_actions(rule->actions, "actions");
-            if (rule->time_triggers.empty()) return;
-            // As in Salesforce: a rule that fires on every edit would queue
-            // its time-based actions again and again.
-            if (rule->on_update && !rule->only_when_newly_true) {
-                throw errors::invalid_field("timeTriggers",
-                                            "Time-based actions need a rule that runs on create only, or with "
-                                            "onlyWhenNewlyTrue");
-            }
-            if (rule->time_triggers.size() > 10) throw errors::invalid_field("timeTriggers", "At most 10 time triggers");
-            for (engine::TimeTrigger& t : rule->time_triggers) {
-                if (std::abs(t.offset_days) > 3650 || std::abs(t.offset_hours) > 24 * 3650) {
-                    throw errors::invalid_field("timeTriggers", "Offsets are limited to ten years");
-                }
-                if (!t.date_field.empty()) {
-                    const meta::FieldDef* f = obj.field(t.date_field);
-                    const meta::FieldType type = f ? f->value_type() : meta::FieldType::Text;
-                    if (f == nullptr || (type != meta::FieldType::Date && type != meta::FieldType::DateTime)) {
-                        throw errors::invalid_field("timeTriggers", "dateField must be a date or date/time field");
-                    }
-                    t.date_field = f->name;
-                }
-                if (t.actions.empty()) throw errors::invalid_field("timeTriggers", "A time trigger needs actions");
-                check_actions(t.actions, "timeTriggers.actions");
-            }
-        });
+        validate_workflow_rule);
 
     // Time-based workflow actions waiting to run.
     r.get(base + "/workflowQueue", authed(ctx, [](http::Request& req) {
@@ -323,16 +342,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
     rule_routes<engine::AssignmentRule>(
         r, ctx, base + "/assignmentRules", "01Q", &engine::AutomationConfig::assignment_rules,
         engine::AutomationConfig::assignment_rule_to_json, engine::AutomationConfig::assignment_rule_from_json,
-        [](const engine::Org& org, engine::AssignmentRule* rule) {
-            rule->object = require_object(org, rule->object).name;
-            if (rule->object != "Lead" && rule->object != "Case") {
-                throw errors::invalid_field("object", "Assignment rules apply to Leads and Cases");
-            }
-            check_formula(rule->criteria, "criteria");
-            for (const std::string& uid : rule->user_ids) {
-                if (org.users.find(uid) == nullptr) throw errors::invalid_field("userIds", "No such user " + uid);
-            }
-        });
+        validate_assignment_rule);
 
     // Profiles: object permissions and field-level security.
     r.get(base + "/profiles", authed(ctx, [](http::Request& req) {
