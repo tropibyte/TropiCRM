@@ -224,6 +224,7 @@ AutomationConfig AutomationConfig::from_json(const json::Value& v) {
 
 json::Value OrgSettings::to_json() const {
     json::Value v = json::Value::object();
+    v.set("requireMfa", require_mfa);
     v.set("timezone", timezone);
     v.set("currency", currency);
     v.set("locale", locale);
@@ -252,6 +253,7 @@ json::Value OrgSettings::to_json() const {
 
 OrgSettings OrgSettings::from_json(const json::Value& v) {
     OrgSettings s;
+    s.require_mfa = v.get_bool("requireMfa", false);
     s.timezone = v.get_string("timezone", s.timezone);
     s.currency = v.get_string("currency", s.currency);
     s.locale = v.get_string("locale", s.locale);
@@ -348,7 +350,8 @@ bool Org::open(std::string* error, bool* is_new) {
 }
 
 void Org::load_config() {
-    reload_config({"org", "schema", "users", "profiles", "roles", "sharing", "settings", "automation", "counters"});
+    reload_config(
+        {"org", "schema", "users", "profiles", "roles", "sharing", "settings", "automation", "counters", "queues"});
 
     // Make sure new ids sort after everything already stored.
     for (const std::string& t : db.table_names()) {
@@ -403,6 +406,12 @@ void Org::reload_config(const std::set<std::string>& keys) {
     if (keys.count("automation") != 0) {
         automation = AutomationConfig();
         if (const json::Value* v = db.meta("automation")) automation = AutomationConfig::from_json(*v);
+    }
+    if (keys.count("queues") != 0) {
+        queues.clear();
+        if (const json::Value* v = db.meta("queues"); v && v->is_array()) {
+            for (const json::Value& q : v->as_array()) queues.push_back(Queue::from_json(q));
+        }
     }
     if (keys.count("counters") != 0) {
         autonumbers.clear();
@@ -547,6 +556,70 @@ void Org::save_settings() {
 
 void Org::save_automation() {
     db.put_meta("automation", automation.to_json());
+}
+
+void Org::save_queues() {
+    json::Value arr = json::Value::array();
+    for (const Queue& q : queues) arr.push_back(q.to_json());
+    db.put_meta("queues", arr);
+}
+
+const Queue* Org::find_queue(const std::string& id) const {
+    if (!is_queue_id(id)) return nullptr;
+    std::string id18;
+    if (!ids::normalize(id, &id18)) return nullptr;
+    for (const Queue& q : queues) {
+        if (q.id == id18) return &q;
+    }
+    return nullptr;
+}
+
+std::vector<std::string> Org::owner_recipients(const std::string& owner_id) const {
+    if (const Queue* q = find_queue(owner_id)) {
+        return q->notify_members ? q->member_ids : std::vector<std::string>{};
+    }
+    if (owner_id.empty()) return {};
+    return {owner_id};
+}
+
+bool Queue::has_member(const std::string& user_id) const {
+    return std::find(member_ids.begin(), member_ids.end(), user_id) != member_ids.end();
+}
+
+bool Queue::supports(const std::string& object) const {
+    return std::any_of(objects.begin(), objects.end(), [&](const std::string& o) { return str::iequals(o, object); });
+}
+
+json::Value Queue::to_json() const {
+    json::Value v = json::Value::object();
+    v.set("id", id);
+    v.set("name", name);
+    json::Value objs = json::Value::array();
+    for (const std::string& o : objects) objs.push_back(o);
+    v.set("objects", std::move(objs));
+    json::Value members = json::Value::array();
+    for (const std::string& m : member_ids) members.push_back(m);
+    v.set("memberIds", std::move(members));
+    v.set("notifyMembers", notify_members);
+    return v;
+}
+
+Queue Queue::from_json(const json::Value& v) {
+    Queue q;
+    q.id = v.get_string("id");
+    q.name = v.get_string("name");
+    if (const json::Value* objs = v.find("objects"); objs && objs->is_array()) {
+        for (const json::Value& o : objs->as_array()) {
+            if (o.is_string()) q.objects.push_back(o.as_string());
+        }
+    }
+    if (const json::Value* members = v.find("memberIds"); members && members->is_array()) {
+        for (const json::Value& m : members->as_array()) {
+            if (m.is_string()) q.member_ids.push_back(m.as_string());
+        }
+    }
+    q.notify_members = v.get_bool("notifyMembers", true);
+    return q;
 }
 
 void Org::save_counters() {

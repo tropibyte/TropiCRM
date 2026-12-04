@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/access.hpp"
@@ -118,6 +119,9 @@ private:
     engine::AccessChecker access_;
     std::map<std::string, Resolved> resolved_;  // by "Object|path|fls"
     std::vector<Record> user_rows_;
+    /// Each semi-join's subquery runs once, when bound: the ids it returned.
+    std::unordered_map<const Condition*, std::unordered_set<std::string>> semi_joins_;
+    void bind_semi_join(const meta::ObjectDef& base, const Condition& c, const Resolved& outer);
 };
 
 /// Parses and runs `tql` for `who`, taking the org's shared lock.

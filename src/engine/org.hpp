@@ -47,6 +47,9 @@ struct OrgSettings {
     /// "*.example.com" for its subdomains). Empty: no redirects.
     std::vector<std::string> web_form_return_hosts;
     BusinessHours hours;
+    /// Every user must sign in with a second factor (TOTP); those without
+    /// one are made to enroll at their next password login.
+    bool require_mfa = false;
 
     json::Value to_json() const;
     static OrgSettings from_json(const json::Value& v);
@@ -120,6 +123,12 @@ public:
     void save_settings();
     void save_automation();
     void save_counters();
+    void save_queues();
+
+    const Queue* find_queue(const std::string& id) const;
+    /// Who hears about a record owned by `owner_id`: that user, or the
+    /// members of that queue (when it notifies them).
+    std::vector<std::string> owner_recipients(const std::string& owner_id) const;
 
     /// The id of the org's standard price book ("" if it has none).
     std::string standard_pricebook_id() const;
@@ -149,6 +158,7 @@ public:
     security::SharingModel sharing;
     OrgSettings settings;
     AutomationConfig automation;
+    std::vector<Queue> queues;
     ids::Generator ids;
     std::map<std::string, int64_t> autonumbers;
     /// Round-robin position of each assignment rule, by rule id. In memory

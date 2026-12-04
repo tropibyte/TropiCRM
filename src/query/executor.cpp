@@ -374,6 +374,11 @@ void Executor::bind_condition(const meta::ObjectDef& base, const Condition& c, b
     // so WHERE and HAVING get the same field-level security as SELECT: an
     // unreadable field is reported as "No such column", like a missing one.
     const Resolved& rp = resolve(base, c.field, true);
+    if (c.subquery) {
+        if (having) throw errors::malformed_query("a semi-join subquery can't be used in HAVING");
+        bind_semi_join(base, c, rp);
+        return;
+    }
     if (c.kind == Condition::Kind::Like) {
         const FieldType t = rp.polymorphic ? FieldType::Text : rp.field->value_type();
         if (!is_text_like(t)) throw errors::malformed_query("LIKE can only be used with text fields");
@@ -384,6 +389,59 @@ void Executor::bind_condition(const meta::ObjectDef& base, const Condition& c, b
         throw errors::malformed_query("INCLUDES and EXCLUDES only work with multi-select picklists");
     }
     check_operand_types(rp, c);
+}
+
+namespace {
+
+bool has_semi_join(const Condition& c) {
+    if (c.subquery) return true;
+    for (const Condition& child : c.children) {
+        if (has_semi_join(child)) return true;
+    }
+    return false;
+}
+
+bool is_id_like(const meta::FieldDef* f) {
+    return f != nullptr && (f->type == FieldType::Id || meta::is_reference_type(f->type));
+}
+
+}  // namespace
+
+void Executor::bind_semi_join(const meta::ObjectDef& base, const Condition& c, const Resolved& outer) {
+    (void)base;
+    const Query& sub = *c.subquery;
+    if (!(outer.polymorphic ? outer.polymorphic_field == "Id" : is_id_like(outer.field))) {
+        throw errors::malformed_query("a semi-join compares an Id or lookup field, not " + c.field.text());
+    }
+    const meta::ObjectDef* inner_obj = org_.schema.object(sub.from);
+    if (inner_obj == nullptr) {
+        throw errors::malformed_query("sObject type '" + sub.from + "' is not supported");
+    }
+    access_.require_object(*inner_obj, engine::ObjectOp::Read);
+    if (sub.select.size() != 1 || sub.select[0].kind != SelectItem::Kind::Field) {
+        throw errors::malformed_query("a semi-join subquery selects exactly one field");
+    }
+    if (sub.is_aggregate() || sub.having || !sub.order_by.empty() || sub.limit >= 0 || sub.offset > 0 ||
+        sub.all_rows) {
+        throw errors::malformed_query("a semi-join subquery can't use GROUP BY, HAVING, ORDER BY, LIMIT or OFFSET");
+    }
+    // One level, as in SOQL: each subquery is a full scan of its object.
+    if (sub.where && has_semi_join(*sub.where)) {
+        throw errors::malformed_query("semi-join subqueries can't contain another semi-join");
+    }
+    const Resolved& inner = resolve(*inner_obj, sub.select[0].path, true);
+    if (!(inner.polymorphic ? inner.polymorphic_field == "Id" : is_id_like(inner.field))) {
+        throw errors::malformed_query("a semi-join subquery selects an Id or lookup field, not " +
+                                      sub.select[0].path.text());
+    }
+    if (sub.where) bind_condition(*inner_obj, *sub.where, false);
+    // Run it now, as the same user: rows they can't see don't count.
+    std::unordered_set<std::string> ids;
+    for (const Record* row : filter(*inner_obj, sub, false)) {
+        const FieldValue v = value_of(*row, inner);
+        if (v.kind() == ValueKind::String && !v.as_string().empty()) ids.insert(v.as_string());
+    }
+    semi_joins_[&c] = std::move(ids);
 }
 
 bool Executor::compare(const FieldValue& lhs, const std::string& op, const Operand& rhs,
@@ -456,6 +514,12 @@ bool Executor::eval(const meta::ObjectDef& base, const Condition& c, const Recor
     switch (c.kind) {
         case Condition::Kind::Compare: return compare(lhs, c.op, c.values[0], rp.field);
         case Condition::Kind::In: {
+            if (c.subquery) {
+                auto it = semi_joins_.find(&c);
+                const bool in = it != semi_joins_.end() && lhs.kind() == ValueKind::String &&
+                                it->second.count(lhs.as_string()) != 0;
+                return c.negated ? !in : in;
+            }
             bool found = false;
             for (const Operand& o : c.values) {
                 if (compare(lhs, "=", o, rp.field)) {

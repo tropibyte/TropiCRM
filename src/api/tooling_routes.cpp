@@ -88,7 +88,13 @@ void validate_assignment_rule(const engine::Org& org, engine::AssignmentRule* ru
     }
     check_formula(rule->criteria, "criteria");
     for (const std::string& uid : rule->user_ids) {
-        if (org.users.find(uid) == nullptr) throw errors::invalid_field("userIds", "No such user " + uid);
+        if (const engine::Queue* q = org.find_queue(uid)) {
+            if (!q->supports(rule->object)) {
+                throw errors::invalid_field("userIds", "Queue " + q->name + " can't own " + rule->object + " records");
+            }
+            continue;
+        }
+        if (org.users.find(uid) == nullptr) throw errors::invalid_field("userIds", "No such user or queue " + uid);
     }
 }
 

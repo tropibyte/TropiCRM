@@ -63,7 +63,9 @@ LeadConvertResult convert_lead(RecordService& records, const Principal& who, con
         throw errors::bad_request("CANNOT_UPDATE_CONVERTED_LEAD", "This lead was already converted");
     }
 
-    const std::string owner = request.owner_id.empty() ? lead.owner_id() : request.owner_id;
+    // A lead still in a queue goes to whoever converts it.
+    std::string owner = request.owner_id.empty() ? lead.owner_id() : request.owner_id;
+    if (is_queue_id(owner)) owner = who.user_id;
     SaveOptions opts;
     opts.allow_duplicates = true;
     LeadConvertResult result;

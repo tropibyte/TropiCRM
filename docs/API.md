@@ -12,6 +12,7 @@ abbreviate that prefix to `…/`.
 * [Composite requests](#composite-requests)
 * [Users and API keys](#users-and-api-keys)
 * [Setup (Tooling API)](#setup-tooling-api)
+* [Queues](#queues)
 * [Sharing](#sharing)
 * [Actions](#actions)
 * [Approvals](#approvals)
@@ -163,7 +164,8 @@ Form-encoded (`application/x-www-form-urlencoded`).
 
 | Grant | Parameters |
 | --- | --- |
-| `password` | `username`, `password` |
+| `password` | `username`, `password`, and `mfa_code` for users with multi-factor authentication (optional: see below) |
+| `mfa` | `mfa_token`, `mfa_code` |
 | `refresh_token` | `refresh_token` |
 
 Response `200`:
@@ -187,6 +189,41 @@ for `auth.lockout_minutes`. Inactive users and users of suspended orgs cannot
 log in. Changing or resetting a user's password ends their existing
 sessions: access tokens issued before the change stop working and refresh
 tokens are revoked.
+
+### Multi-factor authentication
+
+Users can protect their logins with an authenticator app (TOTP, RFC 6238:
+6 digits, 30-second steps, SHA-1, as Google Authenticator, Microsoft
+Authenticator, 1Password and the like compute them). An org can require
+it for everyone with the setting `requireMfa`.
+
+A password login of a user with MFA on answers `401`
+`{"error": "mfa_required", "mfa_token": "…"}` unless it carried a valid
+`mfa_code`. Exchange the `mfa_token` (valid five minutes, once) with
+`grant_type=mfa&mfa_token=…&mfa_code=123456` for the usual tokens. A code
+is accepted once (a replayed code fails) and one step either side of the
+current one, for clock drift. Wrong codes count towards the account
+lockout like wrong passwords. A recovery code works in place of a code,
+once.
+
+When the org requires MFA and the user hasn't set it up, the password
+login answers `401 {"error": "mfa_enrollment_required", "enrollment_token":
+"…"}`. That token (valid 15 minutes) works only for the enrollment
+endpoints below; verifying completes the login and returns the tokens.
+API keys are machine credentials and never ask for a code; step-up and
+enrollment tokens work nowhere else.
+
+| Request | Effect |
+| --- | --- |
+| `GET /services/auth/mfa` | `mfaEnabled`, `enrollmentPending`, `recoveryCodesLeft`, `requiredByOrg`. |
+| `POST /services/auth/mfa/enroll` | Starts enrollment: `{"secret", "otpauthUrl"}` (show the URL as a QR code). With a session or an enrollment token. |
+| `POST /services/auth/mfa/verify` | `{"code": "123456"}` from the app: turns MFA on and returns ten `recoveryCodes`, shown once. With an enrollment token, also the access and refresh tokens. |
+| `POST /services/auth/mfa/recoveryCodes` | `{"code"}`: ten new recovery codes; the old ones stop working. |
+| `POST /services/auth/mfa/disable` | `{"code"}`: turns MFA off (not while the org requires it). |
+| `POST …/users/{id}/mfa/reset` | Manage Users: clears a user's MFA (a lost phone) and ends their sessions. |
+
+The secret and recovery codes are never returned by the users API (only
+`mfaEnabled`); recovery codes are stored as hashes.
 
 ### `POST /services/oauth2/revoke`
 
@@ -594,6 +631,30 @@ Marketing User and Integration User.
 non-empty span within one day with at least one working day (`workdays` is a
 bit per weekday, Sunday = 1). `webFormReturnHosts` lists where web forms may
 redirect (see [Web-to-Lead](#web-to-lead-and-web-to-case)).
+
+---
+
+## Queues
+
+A queue holds records until one of its members takes them: support
+cases, inbound leads. Set `OwnerId` to a queue's id (`00G…`) like a user's.
+Members get owner access to the queue's records; users above a member in
+the role hierarchy get edit access, as for the member's own records.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/queues` | Queues, with `recordCount`. |
+| `POST …/tooling/queues` | `{"name", "objects": ["Case", "Lead"], "memberIds": ["005…"], "notifyMembers": true}`. Leads, Cases, Orders and custom objects can be queued. Manage Users or Customize Application. |
+| `PATCH …/tooling/queues/{id}` | Changes any of those (an object the queue still owns records of can't be removed). |
+| `DELETE …/tooling/queues/{id}` | Refused while it owns records (recycle bin included) or an assignment rule assigns to it. |
+| `POST …/actions/queues/{id}/accept` | `{"recordIds": ["500…"]}`: a member takes records; they become the owner. All or none: a record someone else took first fails the request with `NOT_IN_QUEUE`. |
+
+With `notifyMembers`, members are emailed when a record arrives in the
+queue (created there, assigned there, or moved there). Assignment rules
+can list queue ids among their `userIds`. Workflow email alerts to the
+owner of a queued record go to the queue's members; a task "for the owner"
+goes to the user who saved the record, since queues can't own tasks.
+Converting a queued lead gives the new records to the converting user.
 
 ---
 

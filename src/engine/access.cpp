@@ -105,6 +105,9 @@ Access AccessChecker::compute(const meta::ObjectDef& obj, const Record& r, int d
 
     const std::string owner = r.owner_id();
     if (!owner.empty() && owner == who_.user_id) return Access::All;
+    // A queue's records are its members' to work: like their own.
+    const Queue* queue = is_queue_id(owner) ? org_.find_queue(owner) : nullptr;
+    if (queue != nullptr && queue->has_member(who_.user_id)) return Access::All;
 
     switch (org_.sharing.default_for(obj.name)) {
         case security::OrgDefault::PublicReadWrite: raise(Access::Edit); break;
@@ -124,10 +127,20 @@ Access AccessChecker::compute(const meta::ObjectDef& obj, const Record& r, int d
     }
     if (best >= Access::Edit) return best;
 
-    // Role hierarchy: managers get edit access to their reports' records.
+    // Role hierarchy: managers get edit access to their reports' records,
+    // and to the records of queues their reports are in.
     if (!owner.empty() && !who_.role_id.empty()) {
         const auth::User* owner_user = org_.users.find(owner);
         if (owner_user != nullptr && org_.roles.is_above(who_.role_id, owner_user->role_id)) raise(Access::Edit);
+        if (queue != nullptr) {
+            for (const std::string& member : queue->member_ids) {
+                const auth::User* m = org_.users.find(member);
+                if (m != nullptr && org_.roles.is_above(who_.role_id, m->role_id)) {
+                    raise(Access::Edit);
+                    break;
+                }
+            }
+        }
     }
 
     // Criteria-based sharing rules.

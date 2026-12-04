@@ -32,6 +32,20 @@ struct LoginResult {
     std::string user_id;
     int64_t issued_at = 0;
     int64_t expires_in = 0;
+    /// The password was right but a second factor is needed: no access
+    /// token yet, one of these instead (see the MFA endpoints).
+    std::string mfa_token;         // exchange with a code (grant_type=mfa)
+    std::string enrollment_token;  // the org requires MFA: enroll first
+};
+
+/// Who is calling an MFA endpoint: a signed-in user, or one holding the
+/// enrollment token a password login handed out.
+struct MfaCaller {
+    std::shared_ptr<engine::Org> org;
+    std::string user_id;
+    bool enrolling = false;  // via an enrollment token
+    std::string token_id;
+    int64_t token_expires_at = 0;
 };
 
 /// Turns credentials into principals: password and refresh-token logins,
@@ -43,7 +57,18 @@ public:
 
     /// Throws ApiError(400 invalid_grant) for bad credentials or a locked
     /// account.
-    LoginResult password_login(const std::string& username, const std::string& password, const std::string& client_ip);
+    /// With multi-factor authentication on for the user, `mfa_code` (a TOTP
+    /// or recovery code) completes the login in one step; without it the
+    /// result carries an mfa_token instead of an access token.
+    LoginResult password_login(const std::string& username, const std::string& password, const std::string& client_ip,
+                               const std::string& mfa_code = {});
+    /// Completes a login that needed a second factor. Wrong codes count
+    /// towards the account lockout like wrong passwords.
+    LoginResult mfa_login(const std::string& mfa_token, const std::string& code, const std::string& client_ip);
+    /// Full tokens for a user who has just proved both factors (enrollment).
+    LoginResult issue_for(const std::shared_ptr<engine::Org>& org, const auth::User& user) { return issue(org, user); }
+    /// The caller of an MFA endpoint. Throws ApiError(401).
+    MfaCaller mfa_caller(const http::Request& req) const;
     LoginResult refresh(const std::string& refresh_token);
     void revoke(const std::string& token);
 
@@ -89,6 +114,9 @@ private:
     engine::Principal from_token(const std::string& token) const;
     engine::Principal from_api_key(const std::string& key) const;
     LoginResult issue(const std::shared_ptr<engine::Org>& org, const auth::User& user);
+    std::string issue_scoped(const std::shared_ptr<engine::Org>& org, const auth::User& user, const char* scope,
+                             int64_t ttl_seconds) const;
+    void count_failure(const std::string& username, const std::string& client_ip);
 
     engine::OrgRegistry& registry_;
     auth::TokenService& tokens_;

@@ -20,6 +20,7 @@ add_executable(tropicrm_tests
     test_commerce.cpp
     test_automation_email.cpp
     test_platform.cpp
+    test_security.cpp
 )
 target_link_libraries(tropicrm_tests PRIVATE tropicrm_core tropicrm_build_flags)
 
@@ -42,6 +43,7 @@ set(TROPICRM_TEST_SUITES
     commerce
     time_workflows report_subscriptions smtp email_to_case
     pitr metadata cdc
+    mfa queues semi_joins
 )
 foreach(suite IN LISTS TROPICRM_TEST_SUITES)
     add_test(NAME ${suite} COMMAND tropicrm_tests --suite ${suite})

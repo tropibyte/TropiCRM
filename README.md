@@ -28,11 +28,11 @@ this repository.
 | Objects | Account, Contact, Lead, Opportunity, Opportunity Product, Product, Price Book, Price Book Entry, Quote, Quote Line Item, Order, Order Product, Contract, Case, Email Message, Task, Event, Campaign, Note, Attachment and User, plus custom objects (`Thing__c`). |
 | Fields | Text, long text, email, phone, URL, number, currency, percent, checkbox, date, date/time, picklist, multi-select picklist, lookup, master-detail, auto-number, formula and roll-up summary. |
 | Records | Create, read, update, delete, upsert by external ID, undelete from the recycle bin, field history, ETags and conditional requests. |
-| Query | TQL, a SOQL-like language with parent and child relationships, aggregates, `GROUP BY`/`HAVING`, relative date literals, `INCLUDES`/`EXCLUDES` and server-side cursors. |
+| Query | TQL, a SOQL-like language with parent and child relationships, semi-joins and anti-joins (`IN`/`NOT IN (SELECT …)`), aggregates, `GROUP BY`/`HAVING`, relative date literals, `INCLUDES`/`EXCLUDES` and server-side cursors. |
 | Search | Full-text search across searchable fields with per-object filters. |
-| Security | Profiles with object CRUD and field-level security, a role hierarchy, org-wide defaults, criteria and owner sharing rules, manual shares, API keys, account lockout. |
+| Security | Profiles with object CRUD and field-level security, a role hierarchy, org-wide defaults, criteria and owner sharing rules, manual shares, API keys, account lockout, multi-factor authentication (TOTP, recovery codes, org-wide enforcement). |
 | Automation | Validation rules, workflow rules (field updates, tasks, webhooks, email alerts) with time-based actions, lead and case assignment rules, duplicate checks. |
-| Processes | Lead conversion, multi-step approvals with record locking, record merge, mass ownership transfer. |
+| Processes | Lead conversion, multi-step approvals with record locking, record merge, mass ownership transfer, queues that own records until a member accepts them. |
 | Quote-to-cash | Price books, quotes with subscription lines and totals, quote sync to opportunities, quote documents, orders with activation, contracts with renewal, expiry notices and auto-renewal. |
 | Analytics | Tabular and summary reports (JSON or CSV) with scheduled email subscriptions, dashboards built from reports, opportunity forecasts by role. |
 | Email | SMTP delivery with retries, Email-to-Case with threading by token and Message-ID, replies from cases, email templates with merge fields. |

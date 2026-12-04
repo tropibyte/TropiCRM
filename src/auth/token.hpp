@@ -26,7 +26,8 @@ public:
     explicit TokenService(std::string signing_key, int64_t ttl_seconds = 7200);
 
     /// Fills in token_id, issued_at and expires_at and returns the token.
-    std::string issue(TokenClaims claims) const;
+    /// `ttl_seconds` 0 means the service's default.
+    std::string issue(TokenClaims claims, int64_t ttl_seconds = 0) const;
 
     /// Checks format, signature, expiry and revocation.
     bool verify(std::string_view token, TokenClaims* out, std::string* reason) const;

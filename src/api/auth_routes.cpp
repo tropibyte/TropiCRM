@@ -30,6 +30,27 @@ url::Params oauth_params(const http::Request& req) {
     return out;
 }
 
+/// The password was right; a second factor (or enrolling one) comes next.
+http::Response step_up_response(const LoginResult& r) {
+    json::Value body = json::Value::object();
+    if (!r.mfa_token.empty()) {
+        body.set("error", "mfa_required");
+        body.set("error_description", "Enter the code from your authenticator app (grant_type=mfa)");
+        body.set("mfa_token", r.mfa_token);
+    } else {
+        body.set("error", "mfa_enrollment_required");
+        body.set("error_description",
+                 "Your organization requires multi-factor authentication: set it up with this enrollment token "
+                 "(POST /services/auth/mfa/enroll, then /services/auth/mfa/verify)");
+        body.set("enrollment_token", r.enrollment_token);
+    }
+    http::Response resp = json_response(401, body);
+    resp.headers.set("Cache-Control", "no-store");
+    return resp;
+}
+
+}  // namespace
+
 /// Whether the session cookie gets the Secure flag: when configured, or
 /// when a trusted TLS-terminating proxy says the client used HTTPS. (The
 /// server itself speaks plain HTTP, so it can't be unconditional.)
@@ -62,8 +83,6 @@ http::Response token_response(const LoginResult& r, bool secure) {
     return resp;
 }
 
-}  // namespace
-
 void register_auth_routes(http::Router& r, ApiContext& ctx) {
     r.post("/services/oauth2/token", [&ctx](http::Request& req) {
         const url::Params p = oauth_params(req);
@@ -74,7 +93,16 @@ void register_auth_routes(http::Router& r, ApiContext& ctx) {
             if (username.empty() || password.empty()) {
                 throw ApiError(400, "invalid_request", "username and password are required");
             }
-            return token_response(ctx.auth.password_login(username, password, req.remote_addr), secure_cookie(ctx, req));
+            const LoginResult r =
+                ctx.auth.password_login(username, password, req.remote_addr, url::param(p, "mfa_code"));
+            if (!r.mfa_token.empty() || !r.enrollment_token.empty()) return step_up_response(r);
+            return token_response(r, secure_cookie(ctx, req));
+        }
+        if (grant == "mfa") {
+            const std::string token = url::param(p, "mfa_token");
+            const std::string code = url::param(p, "mfa_code");
+            if (token.empty() || code.empty()) throw ApiError(400, "invalid_request", "mfa_token and mfa_code are required");
+            return token_response(ctx.auth.mfa_login(token, code, req.remote_addr), secure_cookie(ctx, req));
         }
         if (grant == "refresh_token") {
             const std::string token = url::param(p, "refresh_token");

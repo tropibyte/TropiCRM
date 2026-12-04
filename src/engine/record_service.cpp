@@ -155,6 +155,15 @@ void RecordService::check_references(const Org& org, const AccessChecker& access
         if (v.kind() != ValueKind::String) continue;
         if (before != nullptr && before->get(f.name) == v) continue;
         const std::string& id = v.as_string();
+        if (f.name == "OwnerId" && is_queue_id(id)) {
+            const Queue* q = org.find_queue(id);
+            if (q == nullptr || !q->supports(obj.name)) {
+                throw errors::bad_request("INVALID_CROSS_REFERENCE_KEY",
+                                          f.label + ": no queue " + id + " that can own " + obj.label + " records",
+                                          {f.name});
+            }
+            continue;
+        }
         if (f.reference_to == "User") {
             const auth::User* u = org.users.find(id);
             if (u == nullptr || !u->active) {
@@ -317,6 +326,10 @@ void RecordService::run_assignment_rules(Org& org, const Principal& who, const O
         // each org's rotation was skewed by the others'.)
         size_t& next = org.assignment_cursor[rule->id];
         const std::string& user_id = rule->user_ids[next++ % rule->user_ids.size()];
+        if (const Queue* q = org.find_queue(user_id); q != nullptr && q->supports(obj.name)) {
+            r->set("OwnerId", FieldValue::string(q->id));
+            return;
+        }
         const auth::User* u = org.users.find(user_id);
         if (u != nullptr && u->active) {
             r->set("OwnerId", FieldValue::string(u->id));
@@ -570,7 +583,8 @@ void RecordService::execute_actions(Org& org, const Principal& who, const Object
                 std::string owner = r.owner_id();
                 if (action.recipient == "creator") owner = r.text("CreatedById");
                 else if (action.recipient != "owner") owner = action.recipient;
-                if (!owner.empty()) task.set("OwnerId", owner);
+                // A queue can't own a task: it goes to whoever saved the record.
+                if (!owner.empty() && !is_queue_id(owner)) task.set("OwnerId", owner);
                 const ObjectDef& task_obj = require_object(org, "Task");
                 const FieldDef* what = task_obj.field("WhatId");
                 if (reference_allowed(*what, obj.name)) task.set("WhatId", r.id);
@@ -597,8 +611,11 @@ void RecordService::execute_actions(Org& org, const Principal& who, const Object
                 std::string to = r.owner_id();
                 if (action.recipient == "creator") to = r.text("CreatedById");
                 else if (action.recipient != "owner") to = action.recipient;
-                hooks()->email(org, to, action.subject.empty() ? rule.name : action.subject,
-                              obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
+                // An owning queue's members each get the alert.
+                for (const std::string& user : org.owner_recipients(to)) {
+                    hooks()->email(org, user, action.subject.empty() ? rule.name : action.subject,
+                                   obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
+                }
                 break;
             }
         }
@@ -679,7 +696,8 @@ size_t RecordService::run_time_triggers(const std::shared_ptr<Org>& org_ptr, int
         const Record* stored = t ? t->get(e.record_id) : nullptr;
         if (obj == nullptr || stored == nullptr || stored->is_deleted()) continue;
         const Record r = *stored;
-        const Principal system = Principal::system_for(org_ptr, r.owner_id());
+        // As the owner; a queue isn't a user, so then as no one in particular.
+        const Principal system = Principal::system_for(org_ptr, is_queue_id(r.owner_id()) ? std::string() : r.owner_id());
         // One action that fails (say, a validation rule rejects its field
         // update) is logged and dropped; the others still run.
         try {
@@ -744,6 +762,18 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
     if (before != nullptr) track_history(org, who, obj, *before, draft);
     refresh_rollups(org, who, obj, before, draft);
     if (hooks()) hooks()->saved(org, obj, before, draft);
+    // A record that lands in a queue: its members hear about it.
+    if (const std::string owner = draft.owner_id();
+        is_queue_id(owner) && hooks() != nullptr && (before == nullptr || before->owner_id() != owner)) {
+        if (const Queue* q = org.find_queue(owner)) {
+            for (const std::string& member : org.owner_recipients(owner)) {
+                if (member == who.user_id) continue;
+                hooks()->email(org, member, obj.label + " " + record_name(obj, draft) + " is in queue " + q->name,
+                               "A " + obj.label + " was added to the " + q->name +
+                                   " queue. Accept it to make it yours: " + draft.id);
+            }
+        }
+    }
     if (options.run_workflows) run_workflows(org, who, obj, draft, before);
     const Record* stored = org.db.table(obj.name).get(draft.id);
     return stored ? *stored : draft;

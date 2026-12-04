@@ -87,6 +87,27 @@ struct AssignmentRule {
     bool active = true;
 };
 
+/// A queue: a pool of users that can own records (Leads, Cases, Orders and
+/// custom objects) until one of them takes the record. Its members, and
+/// users above them in the role hierarchy, get access to what it owns.
+struct Queue {
+    std::string id;  // 00G...
+    std::string name;
+    std::vector<std::string> objects;     // what it can own
+    std::vector<std::string> member_ids;  // users
+    bool notify_members = true;           // email them when a record arrives
+
+    bool has_member(const std::string& user_id) const;
+    bool supports(const std::string& object) const;
+    json::Value to_json() const;
+    static Queue from_json(const json::Value& v);
+};
+
+/// Queue ids start with 00G (user ids with 005).
+inline bool is_queue_id(const std::string& id) {
+    return id.size() >= 3 && id.compare(0, 3, "00G") == 0;
+}
+
 struct AutomationConfig {
     std::vector<ValidationRule> validation_rules;
     std::vector<WorkflowRule> workflow_rules;

@@ -65,6 +65,7 @@ add_library(tropicrm_core STATIC
     src/storage/table.cpp
     src/storage/wal.cpp
     src/auth/token.cpp
+    src/auth/totp.cpp
     src/auth/user.cpp
     src/security/profile.cpp
     src/security/sharing.cpp
@@ -108,6 +109,8 @@ add_library(tropicrm_core STATIC
     src/api/email_routes.cpp
     src/api/metadata_routes.cpp
     src/api/cdc_routes.cpp
+    src/api/queue_routes.cpp
+    src/api/mfa_routes.cpp
     src/api/helpers.cpp
     src/api/misc_routes.cpp
     src/api/process_routes.cpp

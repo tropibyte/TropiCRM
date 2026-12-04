@@ -317,9 +317,24 @@ An `AccessChecker` is built for a `Principal` and answers:
 
 Record access is the highest of: administrator permissions (*View All*,
 *Modify All*, *View All Data*, *Modify All Data*), the org-wide default,
-ownership (by the user or anyone below them in the role hierarchy), sharing
+ownership (by the user or anyone below them in the role hierarchy, or by a
+queue the user is a member of, or that has a member below them), sharing
 rules for the user's role and the roles above it, manual shares, and for
 `ControlledByParent` objects the access to the parent record.
+
+Queues (`Org::queues`, metadata `queues`) are owners with `00G` ids. Code
+that needs a person for an owner (task owners, the time-based workflow
+principal, lead conversion) substitutes the acting user, and notifications
+go through `Org::owner_recipients`, which expands a queue to its members.
+
+Multi-factor authentication lives in `auth/totp.*` (RFC 6238 over an
+in-tree SHA-1/HMAC-SHA1) and `Authenticator`. Tokens carry a scope: `api`
+for sessions, `mfa` for the five-minute step-up token a password login
+returns when a code is still needed, `mfa_enroll` for the token that only
+the enrollment endpoints accept. `from_token` refuses anything but `api`.
+Each accepted TOTP step is remembered per user, so a code can't be
+replayed; failed codes feed the same lockout counter as failed passwords,
+and a correct password alone doesn't reset it.
 
 The role hierarchy is cached as a parent map; "roles below" is computed by
 walking it.
@@ -414,7 +429,9 @@ implements `Context` for records. Parsed formulas are cached by source text.
 `parser.cpp` turns TQL into a `Query` AST. `Executor`:
 
 1. resolves every field path against the schema, checking FLS and
-   relationship depth;
+   relationship depth, and runs each semi-join subquery once (as the same
+   user, through the same filter), keeping the ids it returns in a set
+   that `IN`/`NOT IN (SELECT …)` tests rows against;
 2. picks a unique or secondary index for an equality filter when it can,
    otherwise scans the table;
 3. filters rows with the `WHERE` clause and the caller's record access;

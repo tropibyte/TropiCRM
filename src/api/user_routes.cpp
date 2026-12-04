@@ -25,7 +25,8 @@ const std::set<std::string> kAdminOnlyFields = {"username", "profileid", "profil
 json::Value user_to_api_json(const auth::User& u) {
     json::Value v = u.to_json();
     for (const char* secret : {"passwordHash", "passwordSalt", "passwordIterations", "resetTokenHash",
-                               "resetExpiresAt", "apiKeys"}) {
+                               "resetExpiresAt", "apiKeys", "mfaSecret", "mfaPendingSecret", "mfaLastStep",
+                               "mfaRecoveryHashes"}) {
         v.erase(secret);
     }
     return v;

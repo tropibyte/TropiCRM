@@ -94,6 +94,11 @@ http::Response error_response(const ApiError& e);
 /// Parses the request body as a JSON object. Throws ApiError.
 json::Value body_object(const http::Request& req);
 
+/// The OAuth token response (and session cookie) for a completed login.
+http::Response token_response(const LoginResult& r, bool secure);
+/// Whether the session cookie should be marked Secure for this request.
+bool secure_cookie(const ApiContext& ctx, const http::Request& req);
+
 /// Throws 403 unless `allowed`.
 void require(bool allowed, const std::string& what);
 
@@ -122,5 +127,7 @@ void register_commerce_routes(http::Router& r, ApiContext& ctx);
 void register_email_routes(http::Router& r, ApiContext& ctx);
 void register_metadata_routes(http::Router& r, ApiContext& ctx);
 void register_cdc_routes(http::Router& r, ApiContext& ctx);
+void register_queue_routes(http::Router& r, ApiContext& ctx);
+void register_mfa_routes(http::Router& r, ApiContext& ctx);
 
 }  // namespace tcrm::api

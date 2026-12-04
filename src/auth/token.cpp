@@ -16,11 +16,11 @@ std::string TokenService::sign(std::string_view payload) const {
     return crypto::base64url_encode(crypto::digest_bytes(crypto::hmac_sha256(key_, payload)));
 }
 
-std::string TokenService::issue(TokenClaims claims) const {
+std::string TokenService::issue(TokenClaims claims, int64_t ttl_seconds) const {
     const int64_t now = timeutil::now_ms();
     claims.token_id = crypto::random_token(12);
     claims.issued_at = now;
-    claims.expires_at = now + ttl_seconds_ * 1000;
+    claims.expires_at = now + (ttl_seconds > 0 ? ttl_seconds : ttl_seconds_) * 1000;
     json::Value body = json::Value::object();
     body.set("org", claims.org_id);
     body.set("sub", claims.user_id);

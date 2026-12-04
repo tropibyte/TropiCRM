@@ -202,6 +202,8 @@ bool Application::init(std::string* error) {
     api::register_email_routes(router_, *ctx_);
     api::register_metadata_routes(router_, *ctx_);
     api::register_cdc_routes(router_, *ctx_);
+    api::register_queue_routes(router_, *ctx_);
+    api::register_mfa_routes(router_, *ctx_);
 
     for (const auto& org : registry_->all()) search_.rebuild(*org);
     webhooks_->start();

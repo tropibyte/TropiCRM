@@ -464,6 +464,11 @@ private:
             return c;
         }
         if (!accept(Tok::LParen)) syntax_error("expected '(' to start a value list", peek().pos);
+        if (c.kind == Condition::Kind::In && is_keyword(peek(), "SELECT")) {
+            c.subquery = std::make_shared<Query>(nested([this] { return parse_query(true); }));
+            if (!accept(Tok::RParen)) syntax_error("expected ')' to end the subquery", peek().pos);
+            return c;
+        }
         do {
             c.values.push_back(parse_operand());
         } while (accept(Tok::Comma));

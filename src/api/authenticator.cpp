@@ -3,6 +3,8 @@
 
 #include "api/authenticator.hpp"
 
+#include "auth/totp.hpp"
+
 #include <optional>
 #include <shared_mutex>
 
@@ -73,8 +75,29 @@ LoginResult Authenticator::issue(const std::shared_ptr<engine::Org>& org, const 
     return r;
 }
 
+std::string Authenticator::issue_scoped(const std::shared_ptr<engine::Org>& org, const auth::User& user,
+                                        const char* scope, int64_t ttl_seconds) const {
+    auth::TokenClaims claims;
+    claims.org_id = org->id();
+    claims.user_id = user.id;
+    claims.scope = scope;
+    return tokens_.issue(claims, ttl_seconds);
+}
+
+void Authenticator::count_failure(const std::string& username, const std::string& client_ip) {
+    const int64_t now = timeutil::now_ms();
+    std::lock_guard<std::mutex> lock(mu_);
+    Failures& f = failures_[str::to_lower(username)];
+    f.last_failure = now;
+    if (++f.count >= settings_.max_failed_logins) {
+        f.locked_until = now + settings_.lockout_minutes * timeutil::kMsPerMinute;
+        f.count = 0;
+        log::warn("auth", "locking ", username, " after repeated failures from ", client_ip);
+    }
+}
+
 LoginResult Authenticator::password_login(const std::string& username, const std::string& password,
-                                          const std::string& client_ip) {
+                                          const std::string& client_ip, const std::string& mfa_code) {
     const int64_t now = timeutil::now_ms();
     // Usernames match case-insensitively, so failures must be counted the
     // same way; otherwise "Admin@x", "ADMIN@x", ... each get fresh attempts.
@@ -88,6 +111,7 @@ LoginResult Authenticator::password_login(const std::string& username, const std
     }
     std::shared_ptr<engine::Org> org = registry_.find_by_username(username);
     bool ok = false;
+    bool step_up = false;  // right password, second factor still to come
     bool hashed = false;
     std::string reason = "authentication failure";
     LoginResult result;
@@ -115,6 +139,14 @@ LoginResult Authenticator::password_login(const std::string& username, const std
                 const security::Profile* prof = org->profiles.find(user->profile_id);
                 if (prof == nullptr || !prof->api_enabled) {
                     reason = "API access is disabled for this user";
+                } else if (user->mfa_enabled && mfa_code.empty()) {
+                    result.mfa_token = issue_scoped(org, *user, "mfa", 5 * 60);
+                    step_up = true;
+                } else if (user->mfa_enabled && !auth::consume_second_factor(user, mfa_code, now)) {
+                    reason = "authentication failure: invalid verification code";
+                } else if (!user->mfa_enabled && org->settings.require_mfa) {
+                    result.enrollment_token = issue_scoped(org, *user, "mfa_enroll", 15 * 60);
+                    step_up = true;
                 } else {
                     user->last_login_at = now;
                     org->save_users();
@@ -123,6 +155,14 @@ LoginResult Authenticator::password_login(const std::string& username, const std
                 }
             }
         }
+    }
+    if (step_up) {
+        // Neither a failure nor a success: the failure count stands until
+        // the second factor is proved (else a correct password would reset
+        // it between guesses at the code).
+        log::info("auth", "login ", username, " from ", client_ip, " needs a second factor");
+        result.org_id = org->id();
+        return result;
     }
     if (!hashed) {
         // An unknown username costs the same PBKDF2 work as a wrong password;
@@ -144,6 +184,80 @@ LoginResult Authenticator::password_login(const std::string& username, const std
         log::warn("auth", "locking ", username, " after repeated failures from ", client_ip);
     }
     throw invalid_grant(reason);
+}
+
+LoginResult Authenticator::mfa_login(const std::string& mfa_token, const std::string& code,
+                                     const std::string& client_ip) {
+    auth::TokenClaims claims;
+    std::string why;
+    if (!tokens_.verify(mfa_token, &claims, &why) || claims.scope != "mfa") {
+        throw invalid_grant("expired or invalid mfa_token; sign in again");
+    }
+    std::shared_ptr<engine::Org> org = registry_.find(claims.org_id);
+    if (org == nullptr || !org->active()) throw invalid_grant("expired or invalid mfa_token; sign in again");
+    std::string username;
+    {
+        engine::OrgReadLock lock(*org);
+        const auth::User* u = org->users.find(claims.user_id);
+        if (u == nullptr || !u->active) throw invalid_grant("authentication failure");
+        username = u->username;
+    }
+    const int64_t now = timeutil::now_ms();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = failures_.find(str::to_lower(username));
+        if (it != failures_.end() && it->second.locked_until > now) {
+            throw invalid_grant("authentication failure: account locked, try again later");
+        }
+    }
+    LoginResult result;
+    bool ok = false;
+    {
+        engine::OrgWriteLock lock(*org);
+        auth::User* user = org->users.find(claims.user_id);
+        if (user != nullptr && user->active && user->mfa_enabled && claims.issued_at >= user->password_changed_at &&
+            auth::consume_second_factor(user, code, now)) {
+            user->last_login_at = now;
+            org->save_users();
+            result = issue(org, *user);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        count_failure(username, client_ip);
+        throw invalid_grant("authentication failure: invalid verification code");
+    }
+    tokens_.revoke(claims.token_id, claims.expires_at);  // one use
+    std::lock_guard<std::mutex> lock(mu_);
+    failures_.erase(str::to_lower(username));
+    log::info("auth", "login ", username, " from ", client_ip, " (second factor)");
+    return result;
+}
+
+MfaCaller Authenticator::mfa_caller(const http::Request& req) const {
+    std::string token;
+    const std::string header = req.headers.get("Authorization");
+    if (str::istarts_with(header, "Bearer ")) token = std::string(str::trim(std::string_view(header).substr(7)));
+    else if (header.empty()) token = cookie_value(req, "sid");
+    auth::TokenClaims claims;
+    std::string why;
+    if (token.empty() || !tokens_.verify(token, &claims, &why) ||
+        (claims.scope != "api" && claims.scope != "mfa_enroll")) {
+        throw errors::unauthorized("Session expired or invalid");
+    }
+    MfaCaller c;
+    c.org = registry_.find(claims.org_id);
+    if (c.org == nullptr || !c.org->active()) throw errors::unauthorized();
+    engine::OrgReadLock lock(*c.org);
+    const auth::User* user = c.org->users.find(claims.user_id);
+    if (user == nullptr || !user->active || claims.issued_at < user->password_changed_at) {
+        throw errors::unauthorized("Session expired or invalid");
+    }
+    c.user_id = user->id;
+    c.enrolling = claims.scope == "mfa_enroll";
+    c.token_id = claims.token_id;
+    c.token_expires_at = claims.expires_at;
+    return c;
 }
 
 LoginResult Authenticator::refresh(const std::string& refresh_token) {
@@ -182,6 +296,8 @@ engine::Principal Authenticator::from_token(const std::string& token) const {
     auth::TokenClaims claims;
     std::string reason;
     if (!tokens_.verify(token, &claims, &reason)) throw errors::unauthorized("Session expired or invalid");
+    // MFA step-up and enrollment tokens only work at the sign-in endpoints.
+    if (claims.scope != "api") throw errors::unauthorized("This token can only be used to finish signing in");
     std::shared_ptr<engine::Org> org = registry_.find(claims.org_id);
     if (org == nullptr || !org->active()) throw errors::unauthorized();
     engine::OrgReadLock lock(*org);

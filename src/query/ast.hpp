@@ -48,6 +48,9 @@ struct Condition {
     std::string op;         // =, !=, <, <=, >, >=
     bool negated = false;   // NOT IN, NOT LIKE
     std::vector<Operand> values;
+    /// IN / NOT IN (SELECT Field FROM Object WHERE ...): a semi-join (or
+    /// anti-join) against the ids the subquery returns.
+    std::shared_ptr<Query> subquery;
 };
 
 struct SelectItem {

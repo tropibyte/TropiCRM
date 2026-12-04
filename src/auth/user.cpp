@@ -53,6 +53,15 @@ json::Value User::to_json() const {
         keys.push_back(std::move(jk));
     }
     v.set("apiKeys", std::move(keys));
+    v.set("mfaEnabled", mfa_enabled);
+    if (!mfa_secret.empty()) v.set("mfaSecret", mfa_secret);
+    if (!mfa_pending_secret.empty()) v.set("mfaPendingSecret", mfa_pending_secret);
+    if (mfa_last_step >= 0) v.set("mfaLastStep", mfa_last_step);
+    if (!mfa_recovery_hashes.empty()) {
+        json::Value rec = json::Value::array();
+        for (const std::string& h : mfa_recovery_hashes) rec.push_back(h);
+        v.set("mfaRecoveryHashes", std::move(rec));
+    }
     return v;
 }
 
@@ -91,6 +100,15 @@ User User::from_json(const json::Value& v) {
             k.created_at = jk.get_int("createdAt");
             k.last_used_at = jk.get_int("lastUsedAt");
             u.api_keys.push_back(std::move(k));
+        }
+    }
+    u.mfa_enabled = v.get_bool("mfaEnabled");
+    u.mfa_secret = v.get_string("mfaSecret");
+    u.mfa_pending_secret = v.get_string("mfaPendingSecret");
+    u.mfa_last_step = v.get_int("mfaLastStep", -1);
+    if (const json::Value* rec = v.find("mfaRecoveryHashes"); rec && rec->is_array()) {
+        for (const json::Value& h : rec->as_array()) {
+            if (h.is_string()) u.mfa_recovery_hashes.push_back(h.as_string());
         }
     }
     return u;

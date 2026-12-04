@@ -677,12 +677,14 @@ IntakeResult intake_email(engine::RecordService& records, const std::shared_ptr<
             records.update_locked(org, system, case_obj, current.id, upd, engine::SaveOptions{});
             result.reopened = true;
         }
-        // The case owner hears about the reply (a queue has no inbox).
-        const std::string case_owner = current.owner_id();
-        if (records.hooks() != nullptr && org.users.find(case_owner) != nullptr) {
+        // The case owner hears about the reply (or, for a queue, its members).
+        if (records.hooks() != nullptr) {
             const std::string number = current.text("CaseNumber");
-            records.hooks()->email(org, case_owner, "New email on case " + number + ": " + m.subject,
-                                   "From: " + m.from_address + "\n\n" + truncate_utf8(m.text_body, 4000));
+            for (const std::string& user : org.owner_recipients(current.owner_id())) {
+                if (org.users.find(user) == nullptr) continue;
+                records.hooks()->email(org, user, "New email on case " + number + ": " + m.subject,
+                                       "From: " + m.from_address + "\n\n" + truncate_utf8(m.text_body, 4000));
+            }
         }
     }
 
