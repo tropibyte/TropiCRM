@@ -762,6 +762,7 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
     if (!who.system && !who.profile.modify_all_data && record_locked(org, id18)) {
         throw errors::bad_request("ENTITY_IS_LOCKED", "This record is locked while it is pending approval");
     }
+    check_standard_delete(org, obj, *existing);
 
     for (const meta::ChildRelationship& rel : obj.children) {
         if (rel.delete_rule != meta::DeleteRule::Restrict) continue;

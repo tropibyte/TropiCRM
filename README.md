@@ -25,7 +25,7 @@ this repository.
 | Area | What you get |
 | --- | --- |
 | Tenancy | Self-service signup creates an isolated org with its own schema, users, data and settings. Platform operators get a separate admin API. |
-| Objects | Account, Contact, Lead, Opportunity, Opportunity Product, Product, Case, Task, Event, Campaign, Note, Attachment and User, plus custom objects (`Thing__c`). |
+| Objects | Account, Contact, Lead, Opportunity, Opportunity Product, Product, Price Book, Price Book Entry, Quote, Quote Line Item, Order, Order Product, Contract, Case, Task, Event, Campaign, Note, Attachment and User, plus custom objects (`Thing__c`). |
 | Fields | Text, long text, email, phone, URL, number, currency, percent, checkbox, date, date/time, picklist, multi-select picklist, lookup, master-detail, auto-number, formula and roll-up summary. |
 | Records | Create, read, update, delete, upsert by external ID, undelete from the recycle bin, field history, ETags and conditional requests. |
 | Query | TQL, a SOQL-like language with parent and child relationships, aggregates, `GROUP BY`/`HAVING`, relative date literals, `INCLUDES`/`EXCLUDES` and server-side cursors. |
@@ -33,6 +33,7 @@ this repository.
 | Security | Profiles with object CRUD and field-level security, a role hierarchy, org-wide defaults, criteria and owner sharing rules, manual shares, API keys, account lockout. |
 | Automation | Validation rules, workflow rules (field updates, tasks, webhooks, email alerts), lead and case assignment rules, duplicate checks. |
 | Processes | Lead conversion, multi-step approvals with record locking, record merge, mass ownership transfer. |
+| Quote-to-cash | Price books, quotes with subscription lines and totals, quote sync to opportunities, quote documents, orders with activation, contracts with renewal, expiry notices and auto-renewal. |
 | Analytics | Tabular and summary reports (JSON or CSV), dashboards built from reports, opportunity forecasts by role. |
 | Integration | Bulk CSV ingest jobs (insert, update, upsert, delete), signed webhooks, composite requests, Web-to-Lead and Web-to-Case, email templates with merge fields. |
 | Operations | Write-ahead log with CRC-checked lines, periodic snapshots, rate limiting, request metrics, setup audit trail, health checks and an admin CLI. |

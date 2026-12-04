@@ -295,6 +295,8 @@ ObjectDef opportunity() {
     o.add_field(currency_code());
     o.add_field(rollup("LineItemTotal", "Line Item Total", "OpportunityLineItem", "OpportunityId", "SUM",
                        "TotalPrice"));
+    o.add_field(lookup("Pricebook2Id", "Price Book", "Pricebook2", "Pricebook2"));
+    o.add_field(read_only(lookup("SyncedQuoteId", "Synced Quote", "Quote", "SyncedQuote")));
     return o;
 }
 
@@ -305,13 +307,186 @@ ObjectDef line_item() {
     o.fields.back().name_field = true;
     o.add_field(master_detail("OpportunityId", "Opportunity", "Opportunity", "Opportunity"));
     o.add_field(required(lookup("Product2Id", "Product", "Product2", "Product2")));
+    o.add_field(lookup("PricebookEntryId", "Price Book Entry", "PricebookEntry", "PricebookEntry"));
     o.add_field(required(number("Quantity", "Quantity", 12, 2)));
     o.add_field(required(currency("UnitPrice", "Sales Price")));
+    o.add_field(read_only(currency("ListPrice", "List Price")));
     o.add_field(percent("Discount", "Discount"));
     o.add_field(formula("TotalPrice", "Total Price", FieldType::Currency,
                         "Quantity * UnitPrice * (1 - BLANKVALUE(Discount, 0) / 100)"));
     o.add_field(textarea("Description", "Line Description"));
     o.searchable = false;
+    return o;
+}
+
+// ---- quote-to-cash -----------------------------------------------------------
+
+FieldDef autonumber(const std::string& name, const std::string& label, const std::string& format) {
+    FieldDef f = make(name, label, FieldType::AutoNumber);
+    f.autonumber_format = format;
+    f.indexed = true;
+    f.searchable = true;
+    return f;
+}
+
+ObjectDef pricebook() {
+    ObjectDef o = make_object("Pricebook2", "Price Book", "Price Books", "01s", false);
+    o.add_field(searchable(required(text("Name", "Price Book Name"))));
+    o.fields.back().name_field = true;
+    o.add_field(checkbox("IsActive", "Active", true));
+    o.add_field(read_only(checkbox("IsStandard", "Is Standard Price Book")));
+    o.add_field(textarea("Description", "Description"));
+    return o;
+}
+
+ObjectDef pricebook_entry() {
+    ObjectDef o = make_object("PricebookEntry", "Price Book Entry", "Pricebook Entries", "01u", false);
+    o.searchable = false;
+    o.add_field(read_only(text("Name", "Product Name")));
+    o.fields.back().name_field = true;
+    o.add_field(master_detail("Pricebook2Id", "Price Book", "Pricebook2", "Pricebook2"));
+    o.add_field(required(lookup("Product2Id", "Product", "Product2", "Product2", DeleteRule::Restrict)));
+    o.add_field(required(currency("UnitPrice", "List Price")));
+    o.add_field(checkbox("IsActive", "Active", true));
+    o.add_field(currency_code());
+    return o;
+}
+
+const char* const kBillingFrequencies[] = {"One-Time", "Monthly", "Quarterly", "Annual"};
+
+FieldDef billing_frequency() {
+    FieldDef f = picklist("BillingFrequency", "Billing Frequency", {}, nullptr, true);
+    for (const char* s : kBillingFrequencies) f.picklist.push_back({s, s, std::string(s) == "One-Time", true});
+    return f;
+}
+
+ObjectDef quote() {
+    ObjectDef o = make_object("Quote", "Quote", "Quotes", "0Q0", false);
+    o.track_history = true;
+    o.add_field(autonumber("QuoteNumber", "Quote Number", "Q-{00000}"));
+    o.add_field(searchable(required(text("Name", "Quote Name"))));
+    o.fields.back().name_field = true;
+    o.add_field(master_detail("OpportunityId", "Opportunity", "Opportunity", "Opportunity"));
+    o.add_field(read_only(lookup("AccountId", "Account Name", "Account", "Account")));
+    o.add_field(lookup("ContactId", "Contact Name", "Contact", "Contact"));
+    o.add_field(lookup("Pricebook2Id", "Price Book", "Pricebook2", "Pricebook2"));
+    o.add_field(tracked(picklist("Status", "Status",
+                                 {"Draft", "Needs Review", "In Review", "Approved", "Rejected", "Presented",
+                                  "Accepted", "Denied"},
+                                 "Draft", true)));
+    o.add_field(make("ExpirationDate", "Expiration Date", FieldType::Date));
+    o.add_field(currency("Tax", "Tax"));
+    o.add_field(currency("ShippingHandling", "Shipping and Handling"));
+    o.add_field(rollup("Subtotal", "Subtotal", "QuoteLineItem", "QuoteId", "SUM", "Subtotal"));
+    o.add_field(rollup("TotalPrice", "Total Price", "QuoteLineItem", "QuoteId", "SUM", "TotalPrice"));
+    o.add_field(rollup("MonthlyRecurringRevenue", "Monthly Recurring Revenue", "QuoteLineItem", "QuoteId", "SUM",
+                       "MonthlyRecurringRevenue"));
+    o.add_field(rollup("LineItemCount", "Line Items", "QuoteLineItem", "QuoteId", "COUNT", ""));
+    o.add_field(formula("Discount", "Discount", FieldType::Currency,
+                        "BLANKVALUE(Subtotal, 0) - BLANKVALUE(TotalPrice, 0)"));
+    o.add_field(formula("GrandTotal", "Grand Total", FieldType::Currency,
+                        "BLANKVALUE(TotalPrice, 0) + BLANKVALUE(Tax, 0) + BLANKVALUE(ShippingHandling, 0)"));
+    o.add_field(read_only(checkbox("IsSyncing", "Syncing")));
+    o.add_field(longtext("Description", "Description"));
+    add_address(&o, "Billing");
+    o.add_field(currency_code());
+    return o;
+}
+
+ObjectDef quote_line_item() {
+    ObjectDef o = make_object("QuoteLineItem", "Quote Line Item", "Quote Line Items", "0QL", false);
+    o.searchable = false;
+    o.add_field(read_only(text("Name", "Product Name")));
+    o.fields.back().name_field = true;
+    o.add_field(master_detail("QuoteId", "Quote", "Quote", "Quote"));
+    o.add_field(lookup("PricebookEntryId", "Price Book Entry", "PricebookEntry", "PricebookEntry"));
+    o.add_field(required(lookup("Product2Id", "Product", "Product2", "Product2")));
+    o.add_field(required(number("Quantity", "Quantity", 12, 2)));
+    o.add_field(required(currency("UnitPrice", "Sales Price")));
+    o.add_field(read_only(currency("ListPrice", "List Price")));
+    o.add_field(percent("Discount", "Discount"));
+    o.add_field(billing_frequency());
+    o.add_field(number("SubscriptionTermMonths", "Subscription Term (Months)", 4, 0));
+    // A subscription line is priced per month: its subtotal covers the term.
+    o.add_field(formula("Subtotal", "Subtotal", FieldType::Currency,
+                        "Quantity * UnitPrice * IF(BLANKVALUE(SubscriptionTermMonths, 0) > 0, SubscriptionTermMonths, 1)"));
+    o.add_field(formula("TotalPrice", "Total Price", FieldType::Currency,
+                        "Subtotal * (1 - BLANKVALUE(Discount, 0) / 100)"));
+    o.add_field(formula("MonthlyRecurringRevenue", "Monthly Recurring Revenue", FieldType::Currency,
+                        "IF(BLANKVALUE(SubscriptionTermMonths, 0) > 0, "
+                        "Quantity * UnitPrice * (1 - BLANKVALUE(Discount, 0) / 100), 0)"));
+    o.add_field(number("SortOrder", "Sort Order", 6, 0));
+    o.add_field(textarea("Description", "Line Item Description"));
+    return o;
+}
+
+ObjectDef order() {
+    ObjectDef o = make_object("Order", "Order", "Orders", "801");
+    o.track_history = true;
+    o.name_field = "OrderNumber";
+    FieldDef num = autonumber("OrderNumber", "Order Number", "{00000000}");
+    num.name_field = true;
+    o.add_field(std::move(num));
+    o.add_field(required(lookup("AccountId", "Account Name", "Account", "Account", DeleteRule::Restrict)));
+    o.add_field(lookup("OpportunityId", "Opportunity", "Opportunity", "Opportunity"));
+    o.add_field(lookup("QuoteId", "Quote", "Quote", "Quote"));
+    o.add_field(lookup("ContractId", "Contract", "Contract", "Contract"));
+    o.add_field(lookup("Pricebook2Id", "Price Book", "Pricebook2", "Pricebook2"));
+    o.add_field(tracked(picklist("Status", "Status", {"Draft", "Activated"}, "Draft", true)));
+    o.add_field(required(make("EffectiveDate", "Order Start Date", FieldType::Date)));
+    o.add_field(make("EndDate", "Order End Date", FieldType::Date));
+    o.add_field(read_only(make("ActivatedDate", "Activated Date", FieldType::DateTime)));
+    o.add_field(rollup("TotalAmount", "Order Amount", "OrderItem", "OrderId", "SUM", "TotalPrice"));
+    o.add_field(longtext("Description", "Description"));
+    add_address(&o, "Billing");
+    add_address(&o, "Shipping");
+    o.add_field(currency_code());
+    return o;
+}
+
+ObjectDef order_item() {
+    ObjectDef o = make_object("OrderItem", "Order Product", "Order Items", "802", false);
+    o.searchable = false;
+    o.add_field(read_only(text("Name", "Product Name")));
+    o.fields.back().name_field = true;
+    o.add_field(master_detail("OrderId", "Order", "Order", "Order"));
+    o.add_field(lookup("PricebookEntryId", "Price Book Entry", "PricebookEntry", "PricebookEntry"));
+    o.add_field(required(lookup("Product2Id", "Product", "Product2", "Product2")));
+    o.add_field(lookup("QuoteLineItemId", "Quote Line Item", "QuoteLineItem", "QuoteLineItem"));
+    o.add_field(required(number("Quantity", "Quantity", 12, 2)));
+    o.add_field(required(currency("UnitPrice", "Unit Price")));
+    o.add_field(read_only(currency("ListPrice", "List Price")));
+    o.add_field(formula("TotalPrice", "Total Price", FieldType::Currency, "Quantity * UnitPrice"));
+    o.add_field(make("ServiceDate", "Start Date", FieldType::Date));
+    o.add_field(make("EndDate", "End Date", FieldType::Date));
+    o.add_field(textarea("Description", "Line Description"));
+    return o;
+}
+
+ObjectDef contract() {
+    ObjectDef o = make_object("Contract", "Contract", "Contracts", "800");
+    o.track_history = true;
+    o.name_field = "ContractNumber";
+    FieldDef num = autonumber("ContractNumber", "Contract Number", "{00000000}");
+    num.name_field = true;
+    o.add_field(std::move(num));
+    o.add_field(required(lookup("AccountId", "Account Name", "Account", "Account", DeleteRule::Restrict)));
+    o.add_field(tracked(picklist("Status", "Status",
+                                 {"Draft", "In Approval Process", "Activated", "Expired", "Terminated"}, "Draft",
+                                 true)));
+    o.add_field(tracked(make("StartDate", "Contract Start Date", FieldType::Date)));
+    o.add_field(tracked(number("ContractTerm", "Contract Term (months)", 4, 0)));
+    o.add_field(formula("EndDate", "Contract End Date", FieldType::Date,
+                        "IF(ISBLANK(StartDate) || ISBLANK(ContractTerm), NULL, ADDMONTHS(StartDate, ContractTerm) - 1)"));
+    o.add_field(picklist("OwnerExpirationNotice", "Owner Expiration Notice", {"15", "30", "45", "60", "90", "120"}));
+    o.add_field(checkbox("AutoRenew", "Renew Automatically"));
+    o.add_field(read_only(lookup("RenewedFromContractId", "Renewed From", "Contract", "RenewedFrom")));
+    o.add_field(read_only(make("ActivatedDate", "Activated Date", FieldType::DateTime)));
+    o.add_field(read_only(checkbox("ExpirationNoticeSent", "Expiration Notice Sent")));
+    o.add_field(longtext("SpecialTerms", "Special Terms"));
+    o.add_field(longtext("Description", "Description"));
+    add_address(&o, "Billing");
+    o.add_field(currency_code());
     return o;
 }
 
@@ -501,6 +676,13 @@ std::vector<ObjectDef> standard_objects() {
     out.push_back(opportunity());
     out.push_back(line_item());
     out.push_back(product());
+    out.push_back(pricebook());
+    out.push_back(pricebook_entry());
+    out.push_back(quote());
+    out.push_back(quote_line_item());
+    out.push_back(order());
+    out.push_back(order_item());
+    out.push_back(contract());
     out.push_back(case_object());
     out.push_back(task());
     out.push_back(event());

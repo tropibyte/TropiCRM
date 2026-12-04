@@ -13,6 +13,7 @@
 #include "util/strutil.hpp"
 #include "util/time.hpp"
 #include "util/url.hpp"
+#include "engine/commerce.hpp"
 #include "engine/transaction.hpp"
 
 namespace fs = std::filesystem;
@@ -166,6 +167,7 @@ bool Application::init(std::string* error) {
     api::register_public_routes(router_, *ctx_);
     api::register_analytics_routes(router_, *ctx_);
     api::register_setup_routes(router_, *ctx_);
+    api::register_commerce_routes(router_, *ctx_);
 
     for (const auto& org : registry_->all()) search_.rebuild(*org);
     webhooks_->start();
@@ -299,7 +301,10 @@ int Application::port() const {
 void Application::run_maintenance() {
     registry_->snapshot_if_needed(static_cast<uint64_t>(config_.get_int("data.snapshot_every", 5000)));
     const int64_t now = timeutil::now_ms();
-    for (const auto& org : registry_->all()) records_->purge_expired(*org, now);
+    for (const auto& org : registry_->all()) {
+        records_->purge_expired(*org, now);
+        engine::run_contract_maintenance(*records_, org, now);
+    }
     public_limiter_->prune(now);
     cursors_.prune(now);
     bulk_->prune(now);

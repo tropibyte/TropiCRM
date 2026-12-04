@@ -17,6 +17,7 @@ abbreviate that prefix to `…/`.
 * [Approvals](#approvals)
 * [Email templates](#email-templates)
 * [Reports, dashboards and forecasts](#reports-dashboards-and-forecasts)
+* [Quote-to-cash](#quote-to-cash)
 * [Bulk ingest](#bulk-ingest)
 * [Webhooks](#webhooks)
 * [Files](#files)
@@ -725,6 +726,72 @@ permission; otherwise it runs as the viewer.
 Sums open and closed opportunity amounts by forecast category (`Pipeline`,
 `Best Case`, `Commit`, `Closed`) for the caller and everyone below them in
 the role hierarchy, broken down by owner.
+
+## Quote-to-cash
+
+Price books, quotes, orders and contracts are standard objects, used through
+the ordinary record, query and bulk endpoints. Their rules and the actions
+below take a deal from quote to order to contract.
+
+| Object | Purpose | Sharing |
+| --- | --- | --- |
+| `Pricebook2` | A price list. Every org has one `IsStandard` price book, created for it, which can't be deleted. | Public read |
+| `PricebookEntry` | A product's price in one price book and currency (`Pricebook2Id`, `Product2Id`, `UnitPrice`, `CurrencyIsoCode`, `IsActive`). | Follows the price book |
+| `Quote` | A priced proposal on an opportunity (`OpportunityId`, master-detail). `QuoteNumber` is automatic; `AccountId` follows the opportunity; `Pricebook2Id` defaults to the opportunity's, else the standard one. | Follows the opportunity |
+| `QuoteLineItem` | A quote line (`QuoteId`, `PricebookEntryId` or `Product2Id`, `Quantity`, `UnitPrice`, `Discount`, `SubscriptionTermMonths`, `BillingFrequency`). | Follows the quote |
+| `Order` | A Draft or Activated order for an account (`AccountId`, `EffectiveDate`, optional `QuoteId`, `ContractId`). `OrderNumber` is automatic. | Follows the account |
+| `OrderItem` | An order product (`OrderId`, `PricebookEntryId` or `Product2Id`, `Quantity`, `UnitPrice`, `ServiceDate`, `EndDate`). | Follows the order |
+| `Contract` | An agreement with an account (`AccountId`, `StartDate`, `ContractTerm` in months, `OwnerExpirationNotice`, `AutoRenew`). `ContractNumber` is automatic. | Follows the account |
+
+Standard users read price books and entries; administrators maintain them.
+Opportunities have `Pricebook2Id` and a read-only `SyncedQuoteId`, and
+opportunity products accept a `PricebookEntryId` too.
+
+**Pricing rules**
+
+- A product has one price per price book and currency (`DUPLICATE_VALUE`).
+  It needs a standard price before it can be added to another price book,
+  and a product with prices can't be deleted.
+- A line given a `PricebookEntryId` takes the entry's product and list price
+  (`ListPrice`), and its sales price too unless `UnitPrice` is sent. The entry
+  must be active, from the parent's price book and in the parent's currency
+  (`FIELD_INTEGRITY_EXCEPTION`).
+- A quote's price book can't change while it has lines.
+
+**Quote totals.** A line's `Subtotal` is `Quantity × UnitPrice`, times
+`SubscriptionTermMonths` for a subscription line (whose `UnitPrice` is per
+month); `TotalPrice` applies the line's `Discount` percentage, and
+`MonthlyRecurringRevenue` is the discounted monthly amount of subscription
+lines. The quote adds them up (`Subtotal`, `TotalPrice`,
+`MonthlyRecurringRevenue`, `LineItemCount`), with `Discount` = `Subtotal` −
+`TotalPrice` and `GrandTotal` = `TotalPrice` + `Tax` + `ShippingHandling`.
+
+**Order and contract lifecycle**
+
+- An order is created as Draft and can be activated once it has products.
+  Activation stamps `ActivatedDate`; after it, only `Description` can change,
+  and the order and its products can't be added to, changed or deleted.
+- A contract is created as Draft or In Approval Process. Activating it needs
+  `StartDate` and `ContractTerm`; `EndDate` is `StartDate` plus the term, less
+  a day. An activated contract can change only its status (to Expired or
+  Terminated), description, notice period and auto-renewal, and can't be
+  deleted. Expired and terminated contracts stay that way.
+- Every minute the server expires activated contracts past their end date.
+  One with `AutoRenew` is first renewed into a new, activated contract. When
+  a contract enters its `OwnerExpirationNotice` period (in days), its owner is
+  emailed once (`ExpirationNoticeSent`).
+- Accounts with orders or contracts can't be deleted.
+
+**Actions**
+
+| Request | Effect |
+| --- | --- |
+| `POST …/actions/quotes/{id}/sync` | Makes this the opportunity's synced quote: the opportunity's products are replaced by the quote's lines (a subscription line's price covers its whole term), its price book and `Amount` follow the quote, and any other quote of the opportunity stops syncing. Needs edit access to the opportunity. Returns `{"opportunityId", "lineItems"}`. Run it again after editing the quote. |
+| `POST …/actions/quotes/{id}/createOrder` | From an Approved or Accepted quote, creates a Draft order with one product per line at the line's net price. `{"effectiveDate": "2027-01-01"}` is optional (default today); subscription lines end after their term. Returns `{"orderId"}` (201). |
+| `POST …/actions/orders/{id}/activate` | Activates a Draft order. |
+| `POST …/actions/contracts/{id}/renew` | From an Activated or Expired contract, creates a Draft contract for the same account starting the day after it ends, with `RenewedFromContractId` set. `{"contractTerm": 24}` is optional (default: the same term). Returns `{"contractId"}` (201). |
+| `GET …/sobjects/Quote/{id}/document` | The quote as an HTML document: lines and totals, with only the fields the caller can read. |
+| `POST …/sobjects/Quote/{id}/document` | Saves that document as an attachment on the quote. Returns `{"attachmentId"}` (201). |
 
 ---
 

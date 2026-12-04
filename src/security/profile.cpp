@@ -33,9 +33,10 @@ ObjectPermissions perms_from_json(const json::Value& v) {
     return p;
 }
 
-const char* const kSalesObjects[] = {"Account",  "Contact", "Lead",  "Opportunity", "OpportunityLineItem",
-                                     "Product2", "Case",    "Task",  "Event",       "Campaign",
-                                     "Note",     "Attachment"};
+const char* const kSalesObjects[] = {"Account",  "Contact",  "Lead",      "Opportunity", "OpportunityLineItem",
+                                     "Product2", "Case",     "Task",      "Event",       "Campaign",
+                                     "Note",     "Attachment", "Quote",   "QuoteLineItem", "Order",
+                                     "OrderItem", "Contract", "Pricebook2", "PricebookEntry"};
 
 }  // namespace
 
@@ -139,6 +140,9 @@ std::vector<Profile> default_profiles() {
     standard.description = "Works with the records they own or that are shared with them";
     for (const char* o : kSalesObjects) standard.objects[o] = ObjectPermissions::crud();
     standard.objects["Product2"] = ObjectPermissions::read_only();
+    // Price lists are managed by administrators; reps read them.
+    standard.objects["Pricebook2"] = ObjectPermissions::read_only();
+    standard.objects["PricebookEntry"] = ObjectPermissions::read_only();
     standard.objects["Campaign"] = ObjectPermissions::read_only();
     standard.export_reports = true;
     out.push_back(standard);

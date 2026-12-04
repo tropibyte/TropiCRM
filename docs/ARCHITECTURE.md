@@ -77,7 +77,7 @@ what the tests call directly (no sockets). `handle()`:
 
 A maintenance thread runs every minute: it snapshots orgs whose logs have
 grown past `data.snapshot_every` entries, purges expired recycle-bin
-records, and prunes rate-limiter buckets.
+records, expires and renews contracts, and prunes rate-limiter buckets.
 
 ## API layer (`src/api`)
 
@@ -353,6 +353,20 @@ this for the record and the children deleted with it, and recounts their
 parents once everything is back. Merges update the master's roll-ups as
 they move the duplicates' children. `tropicrm-admin check` recomputes every
 roll-up and reports any that differ.
+
+## Quote-to-cash (`src/engine/commerce.*`)
+
+Price books, quotes, orders and contracts are standard objects. Their field
+rules -- prices from price book entries, totals, order activation, contract
+dates and status changes -- run in `apply_standard_behavior()`
+(`behaviors.cpp`) like other standard behavior, and `check_standard_delete()`
+protects activated orders and contracts and the standard price book.
+`commerce.cpp` holds the multi-record processes (quote sync, order from
+quote, contract renewal), each one `AtomicScope`, built from the
+`RecordService` building blocks so every step gets the usual checks. Orgs
+created before these objects existed get the standard price book, profile
+permissions and org-wide defaults when they load
+(`Org::upgrade_builtin_config()`).
 
 ## Formulas (`src/formula`)
 

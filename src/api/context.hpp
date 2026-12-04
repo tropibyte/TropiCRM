@@ -116,5 +116,6 @@ void register_process_routes(http::Router& r, ApiContext& ctx);
 void register_public_routes(http::Router& r, ApiContext& ctx);
 void register_analytics_routes(http::Router& r, ApiContext& ctx);
 void register_setup_routes(http::Router& r, ApiContext& ctx);
+void register_commerce_routes(http::Router& r, ApiContext& ctx);
 
 }  // namespace tcrm::api

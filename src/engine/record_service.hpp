@@ -167,6 +167,10 @@ FieldValue compute_rollup(const Org& org, const meta::ObjectDef& parent_obj, con
 void apply_standard_behavior(const Org& org, const meta::ObjectDef& obj, Record* r, const Record* before,
                              const json::Value& requested);
 
+/// Refuses deleting records that the standard objects protect (activated
+/// orders and contracts, the standard price book). Defined in behaviors.cpp.
+void check_standard_delete(const Org& org, const meta::ObjectDef& obj, const Record& r);
+
 /// Adds `hours` of business time to `start_ms`, with business hours read in
 /// the org's time zone `tz`. Returns `start_ms` if the business hours contain
 /// no time at all (no workdays, or an empty daily window).

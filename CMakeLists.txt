@@ -75,6 +75,7 @@ add_library(tropicrm_core STATIC
     src/engine/access.cpp
     src/engine/approvals.cpp
     src/engine/behaviors.cpp
+    src/engine/commerce.cpp
     src/engine/forecast.cpp
     src/engine/formula_context.cpp
     src/engine/lead_convert.cpp
@@ -98,6 +99,7 @@ add_library(tropicrm_core STATIC
     src/api/auth_routes.cpp
     src/api/authenticator.cpp
     src/api/bulk_routes.cpp
+    src/api/commerce_routes.cpp
     src/api/helpers.cpp
     src/api/misc_routes.cpp
     src/api/process_routes.cpp

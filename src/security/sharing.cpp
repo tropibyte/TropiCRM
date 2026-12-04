@@ -157,6 +157,13 @@ SharingModel SharingModel::standard() {
     m.defaults["Note"] = OrgDefault::ControlledByParent;
     m.defaults["Attachment"] = OrgDefault::ControlledByParent;
     m.defaults["User"] = OrgDefault::PublicRead;
+    m.defaults["Pricebook2"] = OrgDefault::PublicRead;
+    m.defaults["PricebookEntry"] = OrgDefault::ControlledByParent;
+    m.defaults["Quote"] = OrgDefault::ControlledByParent;
+    m.defaults["QuoteLineItem"] = OrgDefault::ControlledByParent;
+    m.defaults["Order"] = OrgDefault::ControlledByParent;
+    m.defaults["OrderItem"] = OrgDefault::ControlledByParent;
+    m.defaults["Contract"] = OrgDefault::ControlledByParent;
     return m;
 }
 

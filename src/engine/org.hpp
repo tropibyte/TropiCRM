@@ -121,6 +121,16 @@ public:
     void save_automation();
     void save_counters();
 
+    /// The id of the org's standard price book ("" if it has none).
+    std::string standard_pricebook_id() const;
+    /// Creates the standard price book if the org has none.
+    void ensure_standard_pricebook();
+    /// Brings an org created by an older version up to date: object
+    /// permissions of the built-in profiles and org-wide defaults for
+    /// standard objects added since, and the standard price book. Only adds
+    /// what's missing; settings an administrator made are kept.
+    void upgrade_builtin_config();
+
     /// Changes whenever the schema does. Lets caches keyed on it (describe)
     /// notice schema changes. Guarded by mutex() like everything else.
     uint64_t schema_version() const { return schema_version_; }

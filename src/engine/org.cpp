@@ -406,6 +406,60 @@ void Org::initialize(const std::string& admin_username, const std::string& admin
     save_sharing();
     save_settings();
     save_automation();
+    ensure_standard_pricebook();
+}
+
+std::string Org::standard_pricebook_id() const {
+    const storage::Table* t = db.find_table("Pricebook2");
+    if (t == nullptr) return {};
+    for (const auto& [id, r] : t->rows()) {
+        const FieldValue& standard = r.get("IsStandard");
+        if (!r.is_deleted() && standard.kind() == ValueKind::Bool && standard.as_bool()) return id;
+    }
+    return {};
+}
+
+void Org::ensure_standard_pricebook() {
+    if (!standard_pricebook_id().empty() || schema.object("Pricebook2") == nullptr) return;
+    const int64_t now = timeutil::now_ms();
+    Record r;
+    r.object = "Pricebook2";
+    r.id = new_id("01s");
+    r.version = 1;
+    r.set("Id", FieldValue::string(r.id));
+    r.set("Name", FieldValue::string("Standard Price Book"));
+    r.set("IsActive", FieldValue::boolean(true));
+    r.set("IsStandard", FieldValue::boolean(true));
+    r.set("Description", FieldValue::string("Every product's standard list price"));
+    r.set("CreatedDate", FieldValue::datetime(now));
+    r.set("LastModifiedDate", FieldValue::datetime(now));
+    r.set("SystemModstamp", FieldValue::datetime(now));
+    r.set("IsDeleted", FieldValue::boolean(false));
+    db.put(r);
+}
+
+void Org::upgrade_builtin_config() {
+    bool profiles_changed = false;
+    for (const security::Profile& builtin : security::default_profiles()) {
+        security::Profile* p = profiles.find_mut(builtin.id);
+        if (p == nullptr) continue;
+        for (const auto& [object, perms] : builtin.objects) {
+            if (p->objects.count(object) == 0) {
+                p->objects[object] = perms;
+                profiles_changed = true;
+            }
+        }
+    }
+    if (profiles_changed) save_profiles();
+    bool sharing_changed = false;
+    for (const auto& [object, def] : security::SharingModel::standard().defaults) {
+        if (sharing.defaults.count(object) == 0) {
+            sharing.defaults[object] = def;
+            sharing_changed = true;
+        }
+    }
+    if (sharing_changed) save_sharing();
+    ensure_standard_pricebook();
 }
 
 void Org::save_header() {
@@ -491,6 +545,7 @@ bool OrgRegistry::load(std::string* error) {
             log::warn("registry", "skipping empty org directory ", id);
             continue;
         }
+        org->upgrade_builtin_config();
         std::lock_guard<std::mutex> lock(mu_);
         for (const auth::User& u : org->users.all()) usernames_[str::to_lower(u.username)] = id;
         org_ids_.observe(id);
