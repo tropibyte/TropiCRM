@@ -58,6 +58,31 @@ max_attempts = 10
 # services (including cloud metadata endpoints).
 allow_private_networks = false
 
+[email]
+# SMTP relay for outgoing mail (alerts, password resets, report
+# subscriptions, case replies). Empty: mail is only logged and listed in the
+# outbox. The relay is spoken to in plain SMTP, so point it at a local MTA
+# (Postfix, or a TLS tunnel to your provider) rather than across a network.
+smtp_host =
+smtp_port = 25
+# AUTH PLAIN credentials. Sent only to a relay on this machine unless
+# smtp_allow_plaintext_auth is true.
+smtp_username =
+smtp_password =
+smtp_allow_plaintext_auth = false
+# Required when smtp_host is set: the envelope sender and From: address.
+from_address =
+from_name = TropiCRM
+# Where replies go, e.g. the support address your Email-to-Case gateway
+# receives.
+reply_to =
+helo = tropicrm.localdomain
+timeout_ms = 10000
+# Temporary failures (4xx, timeouts) are retried with doubling delays
+# starting at retry_base_ms; permanent refusals (5xx) are not.
+max_attempts = 5
+retry_base_ms = 30000
+
 [cors]
 # Comma-separated list of origins allowed to call the API from a browser
 # (with the session cookie). "*" allows any origin, token-only. Empty allows

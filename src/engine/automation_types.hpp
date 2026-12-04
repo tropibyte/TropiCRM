@@ -35,6 +35,17 @@ struct WorkflowAction {
 /// Runs `actions` after a save when `criteria` is true. With
 /// `only_when_newly_true`, edits trigger only if the criteria was false
 /// before the edit.
+/// Actions a workflow rule runs later: `offset_days` and `offset_hours`
+/// after the value of `date_field` (a Date or DateTime field of the record),
+/// or after the rule fired when `date_field` is empty. Negative offsets run
+/// before the date ("7 days before CloseDate").
+struct TimeTrigger {
+    int offset_days = 0;
+    int offset_hours = 0;
+    std::string date_field;
+    std::vector<WorkflowAction> actions;
+};
+
 struct WorkflowRule {
     std::string id;
     std::string name;
@@ -44,7 +55,24 @@ struct WorkflowRule {
     bool on_update = true;
     bool only_when_newly_true = false;
     std::vector<WorkflowAction> actions;
+    std::vector<TimeTrigger> time_triggers;
     bool active = true;
+};
+
+/// A time-based workflow action waiting for its time. Stored in the org's
+/// "workflowQueue" metadata, so it is part of transactions and survives
+/// restarts.
+struct QueuedWorkflowAction {
+    std::string id;
+    std::string rule_id;
+    size_t trigger = 0;  // index into the rule's time_triggers
+    std::string object;
+    std::string record_id;
+    int64_t due_at = 0;  // ms since the epoch
+    int64_t queued_at = 0;
+
+    json::Value to_json() const;
+    static QueuedWorkflowAction from_json(const json::Value& v);
 };
 
 /// Assigns new Leads or Cases that match `criteria` to the next user in

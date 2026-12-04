@@ -22,6 +22,7 @@ abbreviate that prefix to `…/`.
 * [Webhooks](#webhooks)
 * [Files](#files)
 * [Web-to-Lead and Web-to-Case](#web-to-lead-and-web-to-case)
+* [Email-to-Case](#email-to-case)
 * [Audit, recent items and health](#audit-recent-items-and-health)
 * [Platform administration](#platform-administration)
 
@@ -499,7 +500,7 @@ Each rule type has `GET` (list), `POST` (create) and `DELETE …/{id}`:
 | Path | Rule |
 | --- | --- |
 | `…/tooling/validationRules` | `object`, `name`, `errorConditionFormula`, `errorMessage`, `errorDisplayField`, `active` |
-| `…/tooling/workflowRules` | `object`, `name`, `criteria`, `onCreate`, `onUpdate`, `onlyWhenNewlyTrue`, `actions`, `active` |
+| `…/tooling/workflowRules` | `object`, `name`, `criteria`, `onCreate`, `onUpdate`, `onlyWhenNewlyTrue`, `actions`, `timeTriggers`, `active` |
 | `…/tooling/assignmentRules` | `object` (`Lead` or `Case`), `name`, `criteria`, `userIds`, `sortOrder`, `active` |
 | `…/tooling/approvalProcesses` | `object`, `name`, `entryCriteria`, `steps`, `approvedField`/`approvedValue`, `rejectedField`/`rejectedValue`, `active` |
 
@@ -512,6 +513,41 @@ Workflow actions:
 {"type": "Webhook", "webhookId": "0Wh…"}
 {"type": "EmailAlert", "recipient": "owner", "subject": "Big deal closed"}
 ```
+
+A workflow rule can also run actions later, with `timeTriggers`:
+
+```json
+{
+  "name": "Chase stalled deals",
+  "object": "Opportunity",
+  "criteria": "AND(Amount > 50000, NOT(IsClosed))",
+  "onUpdate": true,
+  "onlyWhenNewlyTrue": true,
+  "actions": [],
+  "timeTriggers": [
+    {"offsetDays": 3, "actions": [{"type": "CreateTask", "subject": "Check in"}]},
+    {"offsetDays": -7, "dateField": "CloseDate",
+     "actions": [{"type": "EmailAlert", "recipient": "owner", "subject": "Closes in a week"}]}
+  ]
+}
+```
+
+A trigger runs `offsetDays` and `offsetHours` after the rule fired, or, with
+`dateField` (a date or date/time field), relative to that field: a negative
+offset runs before it. Waiting actions are kept with the org's data, so
+they survive restarts and are part of the transaction that queued them.
+They follow changes to their date field, are dropped when the record stops
+meeting the criteria (or the date field is cleared, or the rule is deleted),
+and re-check the criteria just before running. They run as the record's
+owner, on the server's minute timer; an action that fails is logged and
+doesn't stop the others. Rules with time triggers must run on create only
+or with `onlyWhenNewlyTrue`, or every edit would queue them again (at most
+10 triggers, offsets within ten years).
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/workflowQueue` | Actions waiting to run: `ruleId`, `trigger`, `recordId`, `dueAt`. Needs View Setup. |
+| `DELETE …/tooling/workflowQueue/{id}` | Cancels one. Needs Customize Application. |
 
 Assignment rules are evaluated in `sortOrder`; the first match assigns the
 record round-robin across its `userIds`.
@@ -666,10 +702,19 @@ through a record they can't see, renders as blank (or the fallback).
 
 ### `GET …/outbox`
 
-Messages queued for delivery (password resets, email alerts, template sends).
-Administrators only. Password-reset messages are listed with
-`"confidential": true` and their body withheld: the code in them would let
-whoever reads it take over the recipient's account.
+Messages queued for delivery (password resets, email alerts, template sends,
+report subscriptions, case replies). Administrators only. Password-reset
+messages are listed with `"confidential": true` and their body withheld:
+the code in them would let whoever reads it take over the recipient's
+account.
+
+With an SMTP relay configured (`email.smtp_host` and `email.from_address`)
+each message is delivered by a background worker and its `status` moves
+from `queued` to `sent`, or to `failed` with `lastError` after a permanent
+refusal (5xx) or `email.max_attempts` temporary failures, retried with
+doubling delays. Without a relay, messages are `logged` only. Mail is sent
+as base64 UTF-8 text with RFC 2047 subjects; header values never carry line
+breaks from the data.
 
 ---
 
@@ -705,6 +750,26 @@ A summary report's `grandTotal` is its aggregate over every matching record
 (the average of all records for `AVG`, not a sum of group values).
 Reports always run as the caller, so two users can get different numbers
 from the same report.
+
+### Report subscriptions
+
+| Request | Effect |
+| --- | --- |
+| `GET …/analytics/reports/{id}/subscriptions` | Subscriptions you own or receive (all of them with Manage Users). |
+| `POST …/analytics/reports/{id}/subscriptions` | Subscribes (below). Needs Export Reports. |
+| `DELETE …/analytics/reports/{id}/subscriptions/{subId}` | Unsubscribes. The owner, or Manage Users. |
+
+```json
+{"frequency": "weekly", "weekday": 1, "hour": 7, "recipients": ["005…", "005…"]}
+```
+
+`frequency` is `daily`, `weekly` (`weekday` 0 = Sunday … 6) or `monthly`
+(`dayOfMonth` 1–28), at `hour` in the org's time zone. `recipients`
+defaults to you; adding anyone else needs Manage Users and a public report.
+Each recipient gets the report **as it runs for them**, so nobody receives
+rows they couldn't see by running it themselves; recipients without Export
+Reports get the row count and totals but not the rows. The email carries up
+to 200 rows as CSV. Deleting a report deletes its subscriptions.
 
 ### Dashboards
 
@@ -875,6 +940,56 @@ The org must enable `webForms` in its settings.
 
 These endpoints are rate limited per client address
 (`limits.public_requests_per_minute`).
+
+---
+
+## Email-to-Case
+
+Customer email becomes cases. Your mail gateway (a Postfix pipe, an inbound
+mail webhook from your provider, or a script polling a mailbox) posts each
+message received at the support address, raw:
+
+```
+POST /services/email2case?oid=00D…
+X-Email-Token: <gateway token>
+Content-Type: message/rfc822
+
+From: Jane Customer <jane@customer.example>
+Subject: Printer on fire
+Message-ID: <abc@customer.example>
+…
+```
+
+| Response | Meaning |
+| --- | --- |
+| `201` `{"caseId", "emailMessageId", "createdCase": true}` | A new case, with `Origin` Email, `SuppliedEmail`/`SuppliedName`, and the contact (and account) whose email matches the sender, when exactly one does. Assignment rules run. |
+| `200` `{"caseId", "emailMessageId", "createdCase": false, "reopened"}` | A reply, filed on the case it answers. The case owner is emailed; a closed case is reopened (`Status` Working) unless `reopenClosed` is off. |
+| `200` `{"duplicate": true, …}` | This `Message-ID` was filed before (gateways retry). |
+| `200` `{"ignored": true}` | An auto-reply or bounce (`Auto-Submitted`, `Precedence: bulk`…) that answers no case: dropped, so out-of-office replies can't open cases or start mail loops. |
+| `401 INVALID_EMAIL_TOKEN` | Email-to-Case is off for the org, or the token is wrong. |
+| `400 INVALID_EMAIL` | Not a message. |
+
+A message threads onto a case when it carries the case's thread token
+(`[ref:500….a1b2c3d4e5f6]`, which replies sent from the case put in the
+subject and body; the token is keyed with a per-org secret, so it can't be
+forged for another case), or when its `In-Reply-To` or `References` name an
+email already on a case. Multipart messages, base64 and quoted-printable
+bodies, RFC 2047 headers and Latin-1 text are decoded; HTML-only mail is
+converted to text; attachments are skipped. Each message is stored as an
+`EmailMessage` record (`ParentId` the case; `Incoming`, `FromAddress`,
+`ToAddress`, `CcAddress`, `Subject`, `TextBody`, `MessageIdentifier`,
+`InReplyTo`, `References`), visible to whoever can see the case and deleted
+with it.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/emailToCase` | Settings: `enabled`, `reopenClosed`, `defaultPriority`, `defaultOwnerId`, `tokenSet`, and the `endpoint` to give the gateway. |
+| `PATCH …/tooling/emailToCase` | Changes those settings. Needs Customize Application. |
+| `POST …/tooling/emailToCase/token` | Issues a new gateway token (shown once; only its hash is kept) and revokes the old one. |
+| `POST …/sobjects/Case/{id}/emails` | Replies from the case: `{"body": …, "subject"?: …, "to"?: …}`. Needs edit access to the case. `to` defaults to the contact's email, then `SuppliedEmail`; the subject to "Re: " and the last subject received. Records an outgoing `EmailMessage` and queues the mail threaded onto the last message received (`In-Reply-To`, `References`). |
+
+Set `email.reply_to` to the support address so customers' replies come back
+through the gateway.
 
 ---
 

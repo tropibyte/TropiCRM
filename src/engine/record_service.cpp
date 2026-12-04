@@ -13,6 +13,7 @@
 #include "engine/records.hpp"
 #include "meta/codec.hpp"
 #include "model/errors.hpp"
+#include "util/crypto.hpp"
 #include "util/id.hpp"
 #include "util/log.hpp"
 #include "util/strutil.hpp"
@@ -445,6 +446,165 @@ FieldValue compute_rollup(const Org& org, const ObjectDef& parent_obj, const Fie
     return max;
 }
 
+namespace {
+
+constexpr const char* kWorkflowQueue = "workflowQueue";
+constexpr size_t kMaxQueuedWorkflowActions = 10000;
+
+std::vector<QueuedWorkflowAction> load_queue(const Org& org) {
+    std::vector<QueuedWorkflowAction> out;
+    if (const json::Value* v = org.db.meta(kWorkflowQueue); v && v->is_array()) {
+        for (const json::Value& e : v->as_array()) out.push_back(QueuedWorkflowAction::from_json(e));
+    }
+    return out;
+}
+
+void store_queue(Org& org, const std::vector<QueuedWorkflowAction>& queue) {
+    json::Value arr = json::Value::array();
+    for (const QueuedWorkflowAction& e : queue) arr.push_back(e.to_json());
+    org.db.put_meta(kWorkflowQueue, arr);
+}
+
+/// When trigger `t` of a rule is due for record `r`; false when its date
+/// field is empty.
+bool trigger_due(const Org& org, const TimeTrigger& t, const Record& r, int64_t now, int64_t* due) {
+    int64_t base = now;
+    if (!t.date_field.empty()) {
+        const FieldValue& v = r.get(t.date_field);
+        if (v.kind() == ValueKind::Date) base = org.tz().start_of_day_utc(v.as_date());
+        else if (v.kind() == ValueKind::DateTime) base = v.as_datetime();
+        else return false;
+    }
+    *due = base + int64_t{t.offset_days} * timeutil::kMsPerDay + int64_t{t.offset_hours} * timeutil::kMsPerHour;
+    return true;
+}
+
+}  // namespace
+
+std::vector<QueuedWorkflowAction> RecordService::workflow_queue(const Org& org) {
+    return load_queue(org);
+}
+
+void RecordService::schedule_time_triggers(Org& org, const WorkflowRule& rule, const Record& r, bool fired) const {
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    bool changed = false;
+    const int64_t now = timeutil::now_ms();
+    for (size_t i = 0; i < rule.time_triggers.size(); ++i) {
+        auto it = std::find_if(queue.begin(), queue.end(), [&](const QueuedWorkflowAction& e) {
+            return e.rule_id == rule.id && e.trigger == i && e.record_id == r.id;
+        });
+        int64_t due = 0;
+        if (!trigger_due(org, rule.time_triggers[i], r, now, &due)) {
+            // The date it hangs on was cleared: nothing to run.
+            if (it != queue.end()) {
+                queue.erase(it);
+                changed = true;
+            }
+            continue;
+        }
+        if (it != queue.end()) {
+            // Already waiting: follow a changed date field, but don't push a
+            // trigger timed from the firing back each time the record saves.
+            if (!rule.time_triggers[i].date_field.empty() && it->due_at != due) {
+                it->due_at = due;
+                changed = true;
+            }
+            continue;
+        }
+        if (!fired) continue;
+        if (queue.size() >= kMaxQueuedWorkflowActions) {
+            log::warn("workflow", org.id(), ": time-based queue is full; not scheduling ", rule.name, " for ", r.id);
+            continue;
+        }
+        QueuedWorkflowAction e;
+        e.id = "0Wq" + crypto::to_hex(crypto::random_bytes(8));
+        e.rule_id = rule.id;
+        e.trigger = i;
+        e.object = r.object;
+        e.record_id = r.id;
+        e.due_at = due;
+        e.queued_at = now;
+        queue.push_back(std::move(e));
+        changed = true;
+    }
+    if (changed) store_queue(org, queue);
+}
+
+void RecordService::unschedule_time_triggers(Org& org, const std::string& rule_id, const std::string& record_id) const {
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    const size_t before = queue.size();
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+                               [&](const QueuedWorkflowAction& e) {
+                                   return e.rule_id == rule_id && (record_id.empty() || e.record_id == record_id);
+                               }),
+                queue.end());
+    if (queue.size() != before) store_queue(org, queue);
+}
+
+void RecordService::execute_actions(Org& org, const Principal& who, const ObjectDef& obj, const Record& r,
+                                    const Record* before, const WorkflowRule& rule,
+                                    const std::vector<WorkflowAction>& actions, const char* event,
+                                    json::Value* updates) {
+    for (const WorkflowAction& action : actions) {
+        switch (action.type) {
+            case WorkflowAction::Type::FieldUpdate: {
+                const FieldDef* f = obj.field(action.field);
+                if (f == nullptr || !f->is_createable()) {
+                    log::warn("workflow", rule.name, ": can't update field ", action.field);
+                    break;
+                }
+                const FieldValue v = evaluate_formula(action.value_formula, org, obj, r, before, who);
+                if (v == r.get(f->name)) break;
+                json::Value jv;
+                if (v.kind() == ValueKind::Bool) jv = json::Value(v.as_bool());
+                else if (v.is_numeric()) jv = json::Value(v.as_double());
+                else if (!v.is_null()) jv = json::Value(v.to_text());
+                updates->set(f->name, std::move(jv));
+                break;
+            }
+            case WorkflowAction::Type::CreateTask: {
+                json::Value task = json::Value::object();
+                task.set("Subject", action.subject.empty() ? rule.name : action.subject);
+                task.set("ActivityDate",
+                         timeutil::format_date(org.tz().local_date(timeutil::now_ms()) + action.due_in_days));
+                std::string owner = r.owner_id();
+                if (action.recipient == "creator") owner = r.text("CreatedById");
+                else if (action.recipient != "owner") owner = action.recipient;
+                if (!owner.empty()) task.set("OwnerId", owner);
+                const ObjectDef& task_obj = require_object(org, "Task");
+                const FieldDef* what = task_obj.field("WhatId");
+                if (reference_allowed(*what, obj.name)) task.set("WhatId", r.id);
+                else if (reference_allowed(*task_obj.field("WhoId"), obj.name)) task.set("WhoId", r.id);
+                SaveOptions opts;
+                opts.run_workflows = false;
+                create_locked(org, Principal::system_for(who.org, who.user_id), task_obj, task, opts);
+                break;
+            }
+            case WorkflowAction::Type::Webhook: {
+                if (hooks() == nullptr) break;
+                json::Value payload = json::Value::object();
+                payload.set("event", event);
+                payload.set("rule", rule.name);
+                payload.set("object", obj.name);
+                const Principal system = Principal::system_for(who.org);
+                AccessChecker sys(org, system);
+                payload.set("record", record_to_api_json(obj, r, sys));
+                hooks()->webhook(org, action.webhook_id, payload);
+                break;
+            }
+            case WorkflowAction::Type::EmailAlert: {
+                if (hooks() == nullptr) break;
+                std::string to = r.owner_id();
+                if (action.recipient == "creator") to = r.text("CreatedById");
+                else if (action.recipient != "owner") to = action.recipient;
+                hooks()->email(org, to, action.subject.empty() ? rule.name : action.subject,
+                              obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
+                break;
+            }
+        }
+    }
+}
+
 void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDef& obj, const Record& r,
                                   const Record* before) {
     if (t_workflow_depth >= kMaxWorkflowDepth) {
@@ -460,75 +620,84 @@ void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDe
     json::Value updates = json::Value::object();
     for (const WorkflowRule& rule : org.automation.workflow_rules) {
         if (!rule.active || !str::iequals(rule.object, obj.name)) continue;
-        if (created ? !rule.on_create : !rule.on_update) continue;
-        if (!formula::truthy(evaluate_formula(rule.criteria, org, obj, r, before, who))) continue;
+        const bool applies = created ? rule.on_create : rule.on_update;
+        const bool has_triggers = !rule.time_triggers.empty();
+        if (!applies && !(has_triggers && !created)) continue;
+        const bool matches = formula::truthy(evaluate_formula(rule.criteria, org, obj, r, before, who));
+        if (has_triggers && !created) {
+            // Waiting actions are dropped once the record stops meeting the
+            // criteria, and follow a change to the date they're timed from.
+            if (!matches) {
+                unschedule_time_triggers(org, rule.id, r.id);
+                continue;
+            }
+            schedule_time_triggers(org, rule, r, /*fired=*/false);
+        }
+        if (!applies || !matches) continue;
         if (!created && rule.only_when_newly_true &&
             formula::truthy(evaluate_formula(rule.criteria, org, obj, *before, nullptr, who))) {
             continue;
         }
-        for (const WorkflowAction& action : rule.actions) {
-            switch (action.type) {
-                case WorkflowAction::Type::FieldUpdate: {
-                    const FieldDef* f = obj.field(action.field);
-                    if (f == nullptr || !f->is_createable()) {
-                        log::warn("workflow", rule.name, ": can't update field ", action.field);
-                        break;
-                    }
-                    const FieldValue v = evaluate_formula(action.value_formula, org, obj, r, before, who);
-                    if (v == r.get(f->name)) break;
-                    json::Value jv;
-                    if (v.kind() == ValueKind::Bool) jv = json::Value(v.as_bool());
-                    else if (v.is_numeric()) jv = json::Value(v.as_double());
-                    else if (!v.is_null()) jv = json::Value(v.to_text());
-                    updates.set(f->name, std::move(jv));
-                    break;
-                }
-                case WorkflowAction::Type::CreateTask: {
-                    json::Value task = json::Value::object();
-                    task.set("Subject", action.subject.empty() ? rule.name : action.subject);
-                    task.set("ActivityDate",
-                             timeutil::format_date(org.tz().local_date(timeutil::now_ms()) + action.due_in_days));
-                    std::string owner = r.owner_id();
-                    if (action.recipient == "creator") owner = r.text("CreatedById");
-                    else if (action.recipient != "owner") owner = action.recipient;
-                    if (!owner.empty()) task.set("OwnerId", owner);
-                    const ObjectDef& task_obj = require_object(org, "Task");
-                    const FieldDef* what = task_obj.field("WhatId");
-                    if (reference_allowed(*what, obj.name)) task.set("WhatId", r.id);
-                    else if (reference_allowed(*task_obj.field("WhoId"), obj.name)) task.set("WhoId", r.id);
-                    SaveOptions opts;
-                    opts.run_workflows = false;
-                    create_locked(org, Principal::system_for(who.org, who.user_id), task_obj, task, opts);
-                    break;
-                }
-                case WorkflowAction::Type::Webhook: {
-                    if (hooks() == nullptr) break;
-                    json::Value payload = json::Value::object();
-                    payload.set("event", created ? "created" : "updated");
-                    payload.set("rule", rule.name);
-                    payload.set("object", obj.name);
-                    const Principal system = Principal::system_for(who.org);
-                    AccessChecker sys(org, system);
-                    payload.set("record", record_to_api_json(obj, r, sys));
-                    hooks()->webhook(org, action.webhook_id, payload);
-                    break;
-                }
-                case WorkflowAction::Type::EmailAlert: {
-                    if (hooks() == nullptr) break;
-                    std::string to = r.owner_id();
-                    if (action.recipient == "creator") to = r.text("CreatedById");
-                    else if (action.recipient != "owner") to = action.recipient;
-                    hooks()->email(org, to, action.subject.empty() ? rule.name : action.subject,
-                                  obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
-                    break;
-                }
-            }
-        }
+        execute_actions(org, who, obj, r, before, rule, rule.actions, created ? "created" : "updated", &updates);
+        if (has_triggers) schedule_time_triggers(org, rule, r, /*fired=*/true);
     }
     if (updates.size() > 0) {
         SaveOptions opts;
         update_locked(org, Principal::system_for(who.org, who.user_id), obj, r.id, updates, opts);
     }
+}
+
+size_t RecordService::run_time_triggers(const std::shared_ptr<Org>& org_ptr, int64_t now_ms) {
+    Org& org = *org_ptr;
+    {
+        // Most minutes nothing is due: look under the shared lock first.
+        OrgReadLock peek(org);
+        const std::vector<QueuedWorkflowAction> queue = load_queue(org);
+        if (std::none_of(queue.begin(), queue.end(), [&](const QueuedWorkflowAction& e) { return e.due_at <= now_ms; })) {
+            return 0;
+        }
+    }
+    AtomicScope scope(org, hooks_);
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    std::vector<QueuedWorkflowAction> due;
+    std::vector<QueuedWorkflowAction> waiting;
+    for (QueuedWorkflowAction& e : queue) (e.due_at <= now_ms ? due : waiting).push_back(std::move(e));
+    if (due.empty()) {
+        scope.commit();
+        return 0;
+    }
+    store_queue(org, waiting);  // taken off first: running one may schedule others
+    size_t ran = 0;
+    for (const QueuedWorkflowAction& e : due) {
+        const WorkflowRule* rule = nullptr;
+        for (const WorkflowRule& w : org.automation.workflow_rules) {
+            if (w.id == e.rule_id) rule = &w;
+        }
+        if (rule == nullptr || !rule->active || e.trigger >= rule->time_triggers.size()) continue;
+        const ObjectDef* obj = org.schema.object(e.object);
+        const storage::Table* t = org.db.find_table(e.object);
+        const Record* stored = t ? t->get(e.record_id) : nullptr;
+        if (obj == nullptr || stored == nullptr || stored->is_deleted()) continue;
+        const Record r = *stored;
+        const Principal system = Principal::system_for(org_ptr, r.owner_id());
+        // One action that fails (say, a validation rule rejects its field
+        // update) is logged and dropped; the others still run.
+        try {
+            SavepointGuard savepoint;
+            if (formula::truthy(evaluate_formula(rule->criteria, org, *obj, r, nullptr, system))) {
+                json::Value updates = json::Value::object();
+                execute_actions(org, system, *obj, r, nullptr, *rule, rule->time_triggers[e.trigger].actions,
+                                "scheduled", &updates);
+                if (updates.size() > 0) update_locked(org, system, *obj, r.id, updates, SaveOptions{});
+                ++ran;
+            }
+            savepoint.release();
+        } catch (const ApiError& err) {
+            log::warn("workflow", org.id(), ": time-based action of ", rule->name, " on ", r.id, " failed: ", err.what());
+        }
+    }
+    scope.commit();
+    return ran;
 }
 
 // ---- save pipeline ----------------------------------------------------------

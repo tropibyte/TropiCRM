@@ -531,6 +531,28 @@ ObjectDef case_object() {
     return o;
 }
 
+/// An email sent from or received on a case (Email-to-Case). Visible to
+/// whoever can see the case.
+ObjectDef email_message() {
+    ObjectDef o = make_object("EmailMessage", "Email Message", "Email Messages", "02s");
+    o.name_field = "Subject";
+    o.add_field(master_detail("ParentId", "Case", "Case", "Parent"));
+    o.add_field(searchable(text("Subject", "Subject")));
+    o.fields.back().name_field = true;
+    o.add_field(longtext("TextBody", "Text Body", 131072));
+    o.add_field(make("FromAddress", "From Address", FieldType::Email));
+    o.add_field(text("FromName", "From Name"));
+    o.add_field(textarea("ToAddress", "To Address", 4000));
+    o.add_field(textarea("CcAddress", "CC Address", 4000));
+    o.add_field(checkbox("Incoming", "Is Incoming"));
+    o.add_field(picklist("Status", "Status", {"New", "Read", "Replied", "Sent", "Forwarded", "Draft"}, "New", true));
+    o.add_field(make("MessageDate", "Message Date", FieldType::DateTime));
+    o.add_field(indexed(text("MessageIdentifier", "Message ID")));
+    o.add_field(text("InReplyTo", "In Reply To"));
+    o.add_field(textarea("References", "References", 4000));
+    return o;
+}
+
 ObjectDef task() {
     ObjectDef o = make_object("Task", "Task", "Tasks", "00T");
     o.name_field = "Subject";
@@ -684,6 +706,7 @@ std::vector<ObjectDef> standard_objects() {
     out.push_back(order_item());
     out.push_back(contract());
     out.push_back(case_object());
+    out.push_back(email_message());
     out.push_back(task());
     out.push_back(event());
     out.push_back(campaign());

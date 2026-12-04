@@ -114,6 +114,18 @@ Config Config::defaults() {
     c.set("webhooks.timeout_ms", "5000");
     c.set("webhooks.max_attempts", "10");
     c.set("webhooks.allow_private_networks", "false");
+    c.set("email.smtp_host", "");
+    c.set("email.smtp_port", "25");
+    c.set("email.smtp_username", "");
+    c.set("email.smtp_password", "");
+    c.set("email.smtp_allow_plaintext_auth", "false");
+    c.set("email.from_address", "");
+    c.set("email.from_name", "TropiCRM");
+    c.set("email.reply_to", "");
+    c.set("email.helo", "tropicrm.localdomain");
+    c.set("email.timeout_ms", "10000");
+    c.set("email.max_attempts", "5");
+    c.set("email.retry_base_ms", "30000");
     c.set("cors.allowed_origins", "");
     c.set("log.level", "info");
     c.set("log.file", "");

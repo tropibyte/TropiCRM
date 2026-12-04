@@ -14,6 +14,7 @@
 #include "util/time.hpp"
 #include "util/url.hpp"
 #include "engine/commerce.hpp"
+#include "services/report_subscriptions.hpp"
 #include "engine/transaction.hpp"
 
 namespace fs = std::filesystem;
@@ -128,6 +129,29 @@ bool Application::init(std::string* error) {
         static_cast<int>(config_.get_int("webhooks.timeout_ms", 5000)),
         static_cast<int>(config_.get_int("webhooks.max_attempts", 10)),
         config_.get_bool("webhooks.allow_private_networks", false));
+    if (const std::string host = config_.get("email.smtp_host"); !host.empty()) {
+        services::SmtpSettings smtp;
+        smtp.host = host;
+        smtp.port = static_cast<int>(config_.get_int("email.smtp_port", 25));
+        smtp.from_address = config_.get("email.from_address");
+        smtp.from_name = config_.get("email.from_name", "TropiCRM");
+        smtp.reply_to = config_.get("email.reply_to");
+        smtp.helo = config_.get("email.helo", "tropicrm.localdomain");
+        smtp.username = config_.get("email.smtp_username");
+        smtp.password = config_.get("email.smtp_password");
+        smtp.allow_plaintext_auth = config_.get_bool("email.smtp_allow_plaintext_auth", false);
+        smtp.timeout_ms = static_cast<int>(config_.get_int("email.timeout_ms", 10000));
+        smtp.max_attempts = static_cast<int>(config_.get_int("email.max_attempts", 5));
+        smtp.retry_base_ms = static_cast<int>(config_.get_int("email.retry_base_ms", 30000));
+        if (!services::valid_mail_address(smtp.from_address)) {
+            if (error) *error = "email.smtp_host is set but email.from_address is not a valid address";
+            return false;
+        }
+        smtp_ = std::make_unique<services::SmtpRelay>(smtp, outbox_);
+        outbox_.set_sink(smtp_.get());
+        smtp_->start();
+        log::info("app", "delivering mail through ", host, ":", smtp.port);
+    }
     hooks_.add(&search_);
     hooks_.add(webhooks_.get());
     hooks_.add(&outbox_);
@@ -168,6 +192,7 @@ bool Application::init(std::string* error) {
     api::register_analytics_routes(router_, *ctx_);
     api::register_setup_routes(router_, *ctx_);
     api::register_commerce_routes(router_, *ctx_);
+    api::register_email_routes(router_, *ctx_);
 
     for (const auto& org : registry_->all()) search_.rebuild(*org);
     webhooks_->start();
@@ -304,6 +329,17 @@ void Application::run_maintenance() {
     for (const auto& org : registry_->all()) {
         records_->purge_expired(*org, now);
         engine::run_contract_maintenance(*records_, org, now);
+        // One org's failure must not stop the others' scheduled work.
+        try {
+            records_->run_time_triggers(org, now);
+        } catch (const std::exception& e) {
+            log::error("app", org->id(), ": time-based workflow failed: ", e.what());
+        }
+        try {
+            services::run_due_subscriptions(org, outbox_, now);
+        } catch (const std::exception& e) {
+            log::error("app", org->id(), ": report subscriptions failed: ", e.what());
+        }
     }
     public_limiter_->prune(now);
     cursors_.prune(now);
@@ -338,6 +374,7 @@ void Application::shutdown() {
     if (server_) server_->stop();
     if (bulk_) bulk_->stop();
     if (webhooks_) webhooks_->stop();
+    if (smtp_) smtp_->stop();
     if (registry_ && initialized_) {
         for (const auto& org : registry_->all()) {
             engine::OrgWriteLock lock(*org);

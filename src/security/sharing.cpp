@@ -164,6 +164,7 @@ SharingModel SharingModel::standard() {
     m.defaults["Order"] = OrgDefault::ControlledByParent;
     m.defaults["OrderItem"] = OrgDefault::ControlledByParent;
     m.defaults["Contract"] = OrgDefault::ControlledByParent;
+    m.defaults["EmailMessage"] = OrgDefault::ControlledByParent;
     return m;
 }
 

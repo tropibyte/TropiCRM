@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Tropibyte, Inc.
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
+#include <type_traits>
 
 #include "api/context.hpp"
 #include "engine/formula_context.hpp"
@@ -67,7 +69,7 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
                org.save_automation();
                return json_response(201, to_json(rule));
            }));
-    r.del(path + "/{id}", authed(ctx, [member](http::Request& req) {
+    r.del(path + "/{id}", authed(ctx, [member, &ctx](http::Request& req) {
               const engine::Principal& who = principal(req);
               require_customize(who);
               engine::Org& org = *who.org;
@@ -78,6 +80,12 @@ void rule_routes(http::Router& r, ApiContext& ctx, const std::string& path, cons
                                          [&](const Rule& x) { return x.id == req.path_param("id"); }),
                           rules.end());
               if (rules.size() == before) throw errors::not_found();
+              // A deleted workflow rule's waiting actions go with it.
+              if constexpr (std::is_same_v<Rule, engine::WorkflowRule>) {
+                  ctx.records.unschedule_time_triggers(org, req.path_param("id"), {});
+              } else {
+                  (void)ctx;
+              }
               org.save_automation();
               return http::Response::no_content();
           }));
@@ -240,16 +248,77 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
             rule->object = obj.name;
             if (rule->name.empty()) throw errors::invalid_field("name", "Rule name is required");
             check_formula(rule->criteria, "criteria");
-            for (const engine::WorkflowAction& a : rule->actions) {
-                if (a.type == engine::WorkflowAction::Type::FieldUpdate) {
-                    const meta::FieldDef* f = obj.field(a.field);
-                    if (f == nullptr || !f->is_createable()) {
-                        throw errors::invalid_field("actions", "Can't update field " + a.field);
+            auto check_actions = [&](const std::vector<engine::WorkflowAction>& actions, const char* where) {
+                for (const engine::WorkflowAction& a : actions) {
+                    if (a.type == engine::WorkflowAction::Type::FieldUpdate) {
+                        const meta::FieldDef* f = obj.field(a.field);
+                        if (f == nullptr || !f->is_createable()) {
+                            throw errors::invalid_field(where, "Can't update field " + a.field);
+                        }
+                        check_formula(a.value_formula, std::string(where) + ".value");
                     }
-                    check_formula(a.value_formula, "actions.value");
                 }
+            };
+            check_actions(rule->actions, "actions");
+            if (rule->time_triggers.empty()) return;
+            // As in Salesforce: a rule that fires on every edit would queue
+            // its time-based actions again and again.
+            if (rule->on_update && !rule->only_when_newly_true) {
+                throw errors::invalid_field("timeTriggers",
+                                            "Time-based actions need a rule that runs on create only, or with "
+                                            "onlyWhenNewlyTrue");
+            }
+            if (rule->time_triggers.size() > 10) throw errors::invalid_field("timeTriggers", "At most 10 time triggers");
+            for (engine::TimeTrigger& t : rule->time_triggers) {
+                if (std::abs(t.offset_days) > 3650 || std::abs(t.offset_hours) > 24 * 3650) {
+                    throw errors::invalid_field("timeTriggers", "Offsets are limited to ten years");
+                }
+                if (!t.date_field.empty()) {
+                    const meta::FieldDef* f = obj.field(t.date_field);
+                    const meta::FieldType type = f ? f->value_type() : meta::FieldType::Text;
+                    if (f == nullptr || (type != meta::FieldType::Date && type != meta::FieldType::DateTime)) {
+                        throw errors::invalid_field("timeTriggers", "dateField must be a date or date/time field");
+                    }
+                    t.date_field = f->name;
+                }
+                if (t.actions.empty()) throw errors::invalid_field("timeTriggers", "A time trigger needs actions");
+                check_actions(t.actions, "timeTriggers.actions");
             }
         });
+
+    // Time-based workflow actions waiting to run.
+    r.get(base + "/workflowQueue", authed(ctx, [](http::Request& req) {
+              const engine::Principal& who = principal(req);
+              require(who.profile.view_setup || who.profile.customize_application, "view the workflow queue");
+              engine::OrgReadLock lock(*who.org);
+              json::Value records = json::Value::array();
+              for (const engine::QueuedWorkflowAction& e : engine::RecordService::workflow_queue(*who.org)) {
+                  json::Value v = e.to_json();
+                  v.set("dueAt", timeutil::format_datetime(e.due_at));
+                  v.set("queuedAt", timeutil::format_datetime(e.queued_at));
+                  records.push_back(std::move(v));
+              }
+              json::Value out = json::Value::object();
+              out.set("records", std::move(records));
+              return json_response(200, out);
+          }));
+
+    r.del(base + "/workflowQueue/{id}", authed(ctx, [](http::Request& req) {
+              const engine::Principal& who = principal(req);
+              require_customize(who);
+              engine::Org& org = *who.org;
+              engine::OrgWriteLock lock(org);
+              std::vector<engine::QueuedWorkflowAction> queue = engine::RecordService::workflow_queue(org);
+              const size_t before = queue.size();
+              queue.erase(std::remove_if(queue.begin(), queue.end(),
+                                         [&](const engine::QueuedWorkflowAction& e) { return e.id == req.path_param("id"); }),
+                          queue.end());
+              if (queue.size() == before) throw errors::not_found();
+              json::Value arr = json::Value::array();
+              for (const engine::QueuedWorkflowAction& e : queue) arr.push_back(e.to_json());
+              org.db.put_meta("workflowQueue", arr);
+              return http::Response::no_content();
+          }));
 
     rule_routes<engine::AssignmentRule>(
         r, ctx, base + "/assignmentRules", "01Q", &engine::AutomationConfig::assignment_rules,

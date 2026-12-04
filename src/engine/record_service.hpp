@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,6 +113,18 @@ public:
     void refresh_rollups(Org& org, const Principal& who, const meta::ObjectDef& child_obj, const Record* before,
                          const Record& after) const;
 
+    /// Runs the time-based workflow actions that are due, as each record's
+    /// owner (a system principal). Each re-checks its rule's criteria first.
+    /// Returns how many ran.
+    size_t run_time_triggers(const std::shared_ptr<Org>& org, int64_t now_ms);
+
+    /// Time-based workflow actions waiting to run. Caller holds the org lock.
+    static std::vector<QueuedWorkflowAction> workflow_queue(const Org& org);
+
+    /// Drops waiting actions of a rule (of one record, or all when
+    /// `record_id` is empty). Caller holds the org's exclusive lock.
+    void unschedule_time_triggers(Org& org, const std::string& rule_id, const std::string& record_id) const;
+
     /// Where record events go: inside an OrgTransaction, a queue delivered
     /// on commit; otherwise the real hooks.
     RecordHooks* hooks() const;
@@ -149,6 +162,10 @@ private:
                             const Record& after, int depth) const;
     void run_workflows(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& r,
                        const Record* before);
+    void execute_actions(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& r,
+                         const Record* before, const WorkflowRule& rule, const std::vector<WorkflowAction>& actions,
+                         const char* event, json::Value* updates);
+    void schedule_time_triggers(Org& org, const WorkflowRule& rule, const Record& r, bool fired) const;
 
     Record save(Org& org, const Principal& who, const meta::ObjectDef& obj, Record draft, const Record* before,
                 const SaveOptions& options);

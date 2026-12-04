@@ -77,7 +77,9 @@ what the tests call directly (no sockets). `handle()`:
 
 A maintenance thread runs every minute: it snapshots orgs whose logs have
 grown past `data.snapshot_every` entries, purges expired recycle-bin
-records, expires and renews contracts, and prunes rate-limiter buckets.
+records, expires and renews contracts, runs time-based workflow actions
+that are due, sends due report subscriptions, and prunes rate-limiter
+buckets.
 
 ## API layer (`src/api`)
 
@@ -141,6 +143,7 @@ reference; a change that adds shared state should add a row here.
 | HTTP workers (`server.workers`) | `Server::serve`: one connection at a time, every request handler |
 | Webhook workers (`webhooks.workers`) | `WebhookService::run` |
 | Bulk workers (2) | `BulkService::run` and `process` |
+| SMTP worker (with `email.smtp_host`) | `SmtpRelay::run`: one delivery at a time |
 | Maintenance thread | `Application::maintenance_loop`, once a minute |
 | Main thread | startup, shutdown, and the signal flag in `main.cpp` |
 
@@ -157,7 +160,8 @@ reference; a change that adds shared state should add a row here.
 | `WebhookService::mu_` + `cv_` | `queue_`, `log_`, `stopping_`, `workers_`. | Released during network delivery. |
 | `BulkService::mu_` + `cv_` | `jobs_`, `queue_`, `stopping_`, `next_id_`, `workers_`, and each `BulkJob`'s results (`completed_at`, `processed`, `failed`, `error`, `headers`, `success_rows`, `failed_rows`). | A job's description is fixed at creation. Its `data` changes only under `mu_` while the job is Open; once queued, only the worker touches it (reading, then freeing it). Jobs are `shared_ptr`s so a worker keeps its job alive if it is deleted. |
 | `CursorStore::mu_` | `cursors_`. | |
-| `Outbox::mu_` | `messages_` (a bounded queue per org). | |
+| `Outbox::mu_` | `messages_` (a bounded queue per org), including each message's delivery `status`. | `send()` hands the message to the relay after releasing it. |
+| `SmtpRelay::mu_` + `cv_`, `idle_cv_` | `pending_`, `in_flight_`, `stopping_`. | Released during the SMTP dialogue and before reporting a status to the outbox. |
 | `AuditTrail::mu_` | `entries_`. | |
 | `RecentItems::mu_` | `items_`. | |
 | `FileStore::mu_` | The in-memory file map (no data directory). | Files on disk have unique paths per attachment. |
@@ -196,7 +200,7 @@ otherwise a waiter can miss the wakeup.
 Locks are taken outer to inner, never the other way round:
 
 1. **At most one `Org::mu_` at a time.** Code that visits several orgs (API-key lookup, snapshots, the recycle-bin purge, `/metrics`, search rebuilds) locks them one after another. A transaction holds its org's lock throughout, so inside one, `OrgReadLock`/`OrgWriteLock` on that org are no-ops, and on any other org they throw instead of risking a deadlock. That's why a composite's subrequests reuse the caller's principal instead of authenticating again (an API-key lookup locks every org).
-2. **`Org::mu_` can be held while taking:** `OrgRegistry::mu_` (creating a user), `TokenService::mu_` (issuing or revoking tokens), `SearchService::mu_`, `WebhookService::mu_` and `Outbox::mu_` (through `RecordHooks`), `AuditTrail::mu_`, `CursorStore::mu_` (a query opening a cursor) and `LruCache::mu_` (describe and formula caches).
+2. **`Org::mu_` can be held while taking:** `OrgRegistry::mu_` (creating a user), `TokenService::mu_` (issuing or revoking tokens), `SearchService::mu_`, `WebhookService::mu_`, `Outbox::mu_` and `SmtpRelay::mu_` (through `RecordHooks`), `AuditTrail::mu_`, `CursorStore::mu_` (a query opening a cursor) and `LruCache::mu_` (describe and formula caches).
 3. **No other nesting among service locks.** While holding any lock from step 2, or `Authenticator::mu_`, `BulkService::mu_`, `RateLimiter::mu_`, `RecentItems::mu_`, `FileStore::mu_`, `ThreadPool::mu_`, `Server::connections_mu_` or `Application::maintenance_mu_`, code takes no other lock except `Logger::mu_`. In particular it never takes an org lock or calls into `RecordService` while holding one of these: `BulkService` releases its lock before every record operation, and the webhook worker before every delivery.
 4. **`Logger::mu_` is innermost.** Anything may log while holding its own lock; the logger takes no other lock.
 
@@ -354,6 +358,20 @@ parents once everything is back. Merges update the master's roll-ups as
 they move the duplicates' children. `tropicrm-admin check` recomputes every
 roll-up and reports any that differ.
 
+## Time-based workflow (`src/engine/record_service.*`)
+
+A workflow rule's `timeTriggers` are queued in the org metadata entry
+`workflowQueue` when the rule fires, inside the save's transaction, so a
+rolled-back save queues nothing. Each entry names the rule, the trigger and
+the record, and holds its due time: the firing time or the trigger's date
+field, plus the offset. Every later save of the record re-evaluates the
+rule's criteria for its queued entries: no longer matching drops them, a
+changed date field moves them. The maintenance thread first peeks at the
+queue under the shared lock; when something is due it takes the queue's
+due entries off in one transaction and runs each under its own savepoint as
+the record's owner, re-checking the criteria first, so one failing action
+is logged and rolled back without stopping the rest.
+
 ## Quote-to-cash (`src/engine/commerce.*`)
 
 Price books, quotes, orders and contracts are standard objects. Their field
@@ -437,7 +455,10 @@ is what the tests use.
 | `ReportService` | Turns report definitions into TQL, runs them as the caller and formats JSON or CSV. |
 | `Dashboards` | Runs a dashboard's component reports, optionally as a fixed running user. |
 | `BulkService` | Ingest jobs: CSV parsing, background processing on a thread pool, success and failure results. |
-| `Outbox` | Outgoing email (password resets, alerts, template sends), kept for inspection; no SMTP. |
+| `Outbox` | Outgoing email (password resets, alerts, template sends, subscriptions, case replies), kept for inspection with each message's delivery status. |
+| `SmtpRelay` | Delivers the outbox through an SMTP relay on a worker thread: EHLO, optional AUTH PLAIN (loopback only unless allowed), base64 UTF-8 bodies, RFC 2047 subjects, CR/LF stripped from header values; 4xx and network errors retried with doubling delays, 5xx final. |
+| `ReportSubscriptions` | Schedules in the org's time zone. Due subscriptions are run outside the org lock, once per recipient *as that recipient*, so an email never holds rows its reader couldn't see; then the next run is recorded. |
+| `EmailToCase` | A MIME parser (multipart, base64, quoted-printable, RFC 2047, Latin-1, HTML to text) and the intake: gateway token check, de-duplication by Message-ID, threading by HMAC-keyed thread token or `In-Reply-To`/`References`, then the case and `EmailMessage` saved in one transaction. Auto-replies that answer no case are dropped to avoid mail loops. |
 | `Templates` | Email templates with `{!Field}` merge fields. |
 | `AuditTrail` | Setup changes, kept per org in a bounded ring. |
 | `RecentItems` | Each user's recently viewed records. |

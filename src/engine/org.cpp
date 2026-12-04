@@ -85,7 +85,45 @@ json::Value AutomationConfig::workflow_rule_to_json(const WorkflowRule& r) {
         actions.push_back(std::move(ja));
     }
     v.set("actions", std::move(actions));
+    if (!r.time_triggers.empty()) {
+        json::Value triggers = json::Value::array();
+        for (const TimeTrigger& t : r.time_triggers) {
+            json::Value jt = json::Value::object();
+            jt.set("offsetDays", t.offset_days);
+            jt.set("offsetHours", t.offset_hours);
+            if (!t.date_field.empty()) jt.set("dateField", t.date_field);
+            WorkflowRule holder;
+            holder.actions = t.actions;
+            jt.set("actions", workflow_rule_to_json(holder).at("actions"));
+            triggers.push_back(std::move(jt));
+        }
+        v.set("timeTriggers", std::move(triggers));
+    }
     return v;
+}
+
+json::Value QueuedWorkflowAction::to_json() const {
+    json::Value v = json::Value::object();
+    v.set("id", id);
+    v.set("ruleId", rule_id);
+    v.set("trigger", trigger);
+    v.set("object", object);
+    v.set("recordId", record_id);
+    v.set("dueAt", due_at);
+    v.set("queuedAt", queued_at);
+    return v;
+}
+
+QueuedWorkflowAction QueuedWorkflowAction::from_json(const json::Value& v) {
+    QueuedWorkflowAction q;
+    q.id = v.get_string("id");
+    q.rule_id = v.get_string("ruleId");
+    q.trigger = static_cast<size_t>(std::max<int64_t>(0, v.get_int("trigger")));
+    q.object = v.get_string("object");
+    q.record_id = v.get_string("recordId");
+    q.due_at = v.get_int("dueAt");
+    q.queued_at = v.get_int("queuedAt");
+    return q;
 }
 
 WorkflowRule AutomationConfig::workflow_rule_from_json(const json::Value& v) {
@@ -109,6 +147,16 @@ WorkflowRule AutomationConfig::workflow_rule_from_json(const json::Value& v) {
             a.webhook_id = ja.get_string("webhookId");
             a.recipient = ja.get_string("recipient", "owner");
             r.actions.push_back(std::move(a));
+        }
+    }
+    if (const json::Value* triggers = v.find("timeTriggers"); triggers && triggers->is_array()) {
+        for (const json::Value& jt : triggers->as_array()) {
+            TimeTrigger t;
+            t.offset_days = static_cast<int>(jt.get_int("offsetDays"));
+            t.offset_hours = static_cast<int>(jt.get_int("offsetHours"));
+            t.date_field = jt.get_string("dateField");
+            t.actions = workflow_rule_from_json(jt).actions;
+            r.time_triggers.push_back(std::move(t));
         }
     }
     return r;

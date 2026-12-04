@@ -24,6 +24,7 @@
 #include "services/files.hpp"
 #include "services/outbox.hpp"
 #include "services/search.hpp"
+#include "services/smtp.hpp"
 #include "services/webhooks.hpp"
 #include "util/config.hpp"
 #include "util/file_lock.hpp"
@@ -59,6 +60,7 @@ public:
     engine::RecordService& records() { return *records_; }
     services::SearchService& search() { return search_; }
     services::Outbox& outbox() { return outbox_; }
+    services::SmtpRelay* smtp() { return smtp_.get(); }
     services::AuditTrail& audit() { return audit_; }
     services::BulkService& bulk() { return *bulk_; }
     const Config& config() const { return config_; }
@@ -78,6 +80,7 @@ private:
     std::unique_ptr<engine::OrgRegistry> registry_;
     services::SearchService search_;
     services::Outbox outbox_;
+    std::unique_ptr<services::SmtpRelay> smtp_;  // declared after outbox_: stopped first
     std::unique_ptr<services::WebhookService> webhooks_;
     services::HookFanout hooks_;
     std::unique_ptr<engine::RecordService> records_;

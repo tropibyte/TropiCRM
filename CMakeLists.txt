@@ -89,6 +89,9 @@ add_library(tropicrm_core STATIC
     src/services/dashboards.cpp
     src/services/files.cpp
     src/services/outbox.cpp
+    src/services/report_subscriptions.cpp
+    src/services/smtp.cpp
+    src/services/email_to_case.cpp
     src/services/recent.cpp
     src/services/reports.cpp
     src/services/search.cpp
@@ -100,6 +103,7 @@ add_library(tropicrm_core STATIC
     src/api/authenticator.cpp
     src/api/bulk_routes.cpp
     src/api/commerce_routes.cpp
+    src/api/email_routes.cpp
     src/api/helpers.cpp
     src/api/misc_routes.cpp
     src/api/process_routes.cpp

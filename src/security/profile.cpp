@@ -36,7 +36,7 @@ ObjectPermissions perms_from_json(const json::Value& v) {
 const char* const kSalesObjects[] = {"Account",  "Contact",  "Lead",      "Opportunity", "OpportunityLineItem",
                                      "Product2", "Case",     "Task",      "Event",       "Campaign",
                                      "Note",     "Attachment", "Quote",   "QuoteLineItem", "Order",
-                                     "OrderItem", "Contract", "Pricebook2", "PricebookEntry"};
+                                     "OrderItem", "Contract", "Pricebook2", "PricebookEntry", "EmailMessage"};
 
 }  // namespace
 
