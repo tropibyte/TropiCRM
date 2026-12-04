@@ -84,6 +84,8 @@ ChangeEventService::Stream& ChangeEventService::stream_for(const engine::Org& or
 void ChangeEventService::load(const engine::Org& org) {
     if (!org.db.persistent()) return;
     const std::string path = (fs::path(org.db.dir()) / "changes.log").string();
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return;  // never captured anything: opened on the first event
     std::deque<json::Value> events;
     uint64_t max_id = 0;
     uint64_t logged = 0;

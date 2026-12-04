@@ -194,7 +194,9 @@ a new version, recalculates roll-ups on its parents and leaves records
 created since alone unless given `--delete-newer` (which moves them to the
 recycle bin). Keep archive files for your retention window: a base and
 every log numbered from it onwards are needed to restore to a time after
-that base.
+that base. If you replace an org's directory with a restored copy, move
+its old archive directory aside first: the restored org continues from
+the restore point, and its archive should start there too.
 
 ## Repository layout
 
