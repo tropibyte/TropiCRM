@@ -90,7 +90,12 @@ FieldValue arithmetic(const std::string& op, const FieldValue& a, const FieldVal
 }
 
 int64_t to_int(const FieldValue& v, size_t pos) {
-    return static_cast<int64_t>(std::floor(to_number(v, pos)));
+    const double d = std::floor(to_number(v, pos));
+    // Out of int64's range the conversion is undefined; the callers (LEFT,
+    // MID, LPAD, ROUND...) clamp to small ranges anyway.
+    if (!(d > -9e18)) return -9000000000000000000LL;
+    if (!(d < 9e18)) return 9000000000000000000LL;
+    return static_cast<int64_t>(d);
 }
 
 int64_t to_date(const FieldValue& v, Context& ctx, size_t pos) {
@@ -250,15 +255,23 @@ FieldValue call(const Node& n, Context& ctx) {
     if (f == "MOD") {
         if (a[0].is_null() || a[1].is_null()) return FieldValue::null();
         const double x = to_number(a[0], pos), y = to_number(a[1], pos);
-        if (x == std::floor(x) && y == std::floor(y)) {
+        // Checked first: the integer branch below divided by zero, which
+        // killed the server (SIGFPE) on any save whose formula reached
+        // MOD(x, 0).
+        if (y == 0) fail("MOD by zero", pos);
+        if (x == std::floor(x) && y == std::floor(y) && std::fabs(x) < 9e15 && std::fabs(y) < 9e15) {
             return FieldValue::integer(static_cast<int64_t>(x) % static_cast<int64_t>(y));
         }
-        if (y == 0) fail("MOD by zero", pos);
         return num(std::fmod(x, y));
     }
     if (f == "DATE") {
         const int64_t y = to_int(a[0], pos), m = to_int(a[1], pos), d = to_int(a[2], pos);
-        if (m < 1 || m > 12 || d < 1 || d > 31) fail("DATE: invalid date", pos);
+        // Day checked against the month (DATE(2026, 2, 31) used to roll over
+        // into March) and the year kept in range (it's narrowed to int).
+        if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 ||
+            d > timeutil::days_in_month(static_cast<int>(y), static_cast<int>(m))) {
+            fail("DATE: invalid date", pos);
+        }
         return FieldValue::date(timeutil::days_from_civil(static_cast<int>(y), static_cast<int>(m), static_cast<int>(d)));
     }
     if (f == "DATEVALUE") {

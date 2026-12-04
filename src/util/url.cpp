@@ -27,7 +27,7 @@ std::string percent_decode(std::string_view s, bool plus_as_space) {
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         const char c = s[i];
-        if (c == '%' && i + 2 <= s.size()) {
+        if (c == '%' && i + 2 < s.size()) {  // both hex digits inside s
             const int hi = hex_value(s[i + 1]);
             const int lo = hex_value(s[i + 2]);
             if (hi >= 0 && lo >= 0) {

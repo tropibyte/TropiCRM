@@ -40,15 +40,21 @@ std::string_view trim(std::string_view s) {
     return rtrim(ltrim(s));
 }
 
+// ASCII only, and never through std::tolower/toupper: those take an int
+// that must be EOF or an unsigned char's value, so passing a plain char from
+// UTF-8 text (negative where char is signed) is undefined -- and an MSVC
+// debug build stops on an assertion. Bytes outside A-Z/a-z pass through.
 std::string to_lower(std::string_view s) {
     std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(c));
+    for (char& c : out) c = ascii_lower(c);
     return out;
 }
 
 std::string to_upper(std::string_view s) {
     std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::toupper(c));
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
     return out;
 }
 
@@ -163,6 +169,13 @@ std::string format_double(double v, int max_decimals) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
         return buf;
+    }
+    if (std::fabs(v) >= 1e15) {
+        // Fixed notation needs hundreds of digits for large values and was
+        // cut off at the buffer's end; the shortest round-trip form isn't.
+        char big[32];
+        const auto [end, ec] = std::to_chars(big, big + sizeof big, v);
+        return ec == std::errc() ? std::string(big, end) : std::string("0");
     }
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.*f", max_decimals, v);

@@ -105,6 +105,13 @@ public:
                          const json::Value& fields, const SaveOptions& options);
     void remove_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const std::string& id);
 
+    /// Recalculates the roll-up summary fields that `child` feeds: on the
+    /// parent it points at now and, when `before` pointed elsewhere, on that
+    /// one too. Callers that change records directly (merge, delete,
+    /// undelete) use it; saves through this service call it themselves.
+    void refresh_rollups(Org& org, const Principal& who, const meta::ObjectDef& child_obj, const Record* before,
+                         const Record& after) const;
+
     /// Where record events go: inside an OrgTransaction, a queue delivered
     /// on commit; otherwise the real hooks.
     RecordHooks* hooks() const;
@@ -122,7 +129,8 @@ private:
 
     void apply_fields(const Org& org, const AccessChecker& access, const meta::ObjectDef& obj,
                       const json::Value& fields, Mode mode, Record* draft) const;
-    void check_references(const Org& org, const meta::ObjectDef& obj, const Record& r, const Record* before) const;
+    void check_references(const Org& org, const AccessChecker& access, const meta::ObjectDef& obj, const Record& r,
+                          const Record* before) const;
     void apply_defaults(const Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r) const;
     void assign_autonumbers(Org& org, const meta::ObjectDef& obj, Record* r) const;
     void compute_formulas(const Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r,
@@ -135,7 +143,10 @@ private:
     void run_assignment_rules(Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r) const;
     void track_history(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& before,
                        const Record& after) const;
-    void update_rollups(Org& org, const meta::ObjectDef& child_obj, const Record& child) const;
+    void recalc_rollup(Org& org, const Principal& who, const meta::ObjectDef& parent_obj, const meta::FieldDef& field,
+                       const std::string& parent_id, int depth) const;
+    void refresh_rollups_at(Org& org, const Principal& who, const meta::ObjectDef& child_obj, const Record* before,
+                            const Record& after, int depth) const;
     void run_workflows(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& r,
                        const Record* before);
 
@@ -144,6 +155,12 @@ private:
 
     RecordHooks* hooks_;
 };
+
+/// The value roll-up summary field `field` of `parent_obj` should have for the
+/// parent record `parent_id`: computed from its live (not deleted) children.
+/// Shared by the save pipeline and tropicrm-admin's consistency check.
+FieldValue compute_rollup(const Org& org, const meta::ObjectDef& parent_obj, const meta::FieldDef& field,
+                          const std::string& parent_id);
 
 /// Applies the built-in behavior of standard objects (opportunity stages,
 /// case status, task completion, SLA dates...). Defined in behaviors.cpp.

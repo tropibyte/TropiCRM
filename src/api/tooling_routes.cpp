@@ -19,6 +19,19 @@ void require_customize(const engine::Principal& who) {
     require(who.profile.customize_application || who.profile.modify_all_data, "customize the application");
 }
 
+void require_manage_profiles(const engine::Principal& who) {
+    require(who.profile.manage_users, "manage profiles");
+}
+
+constexpr const char* kSystemAdministratorProfileId = "00e000000000001AAA";
+
+bool is_builtin_profile(const std::string& id) {
+    for (const security::Profile& p : security::default_profiles()) {
+        if (p.id == id) return true;
+    }
+    return false;
+}
+
 void check_formula(const std::string& source, const std::string& field) {
     try {
         formula::Formula::compile(source);
@@ -265,7 +278,10 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
 
     r.patch(base + "/profiles/{id}", authed(ctx, [&ctx](http::Request& req) {
                 const engine::Principal& who = principal(req);
-                require_customize(who);
+                // Profiles grant permissions, so changing one is user
+                // management (as in Salesforce): with Customize Application
+                // alone, a user could give their own profile Modify All Data.
+                require_manage_profiles(who);
                 const json::Value body = body_object(req);
                 engine::Org& org = *who.org;
                 engine::OrgWriteLock lock(org);
@@ -283,7 +299,18 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
                 }
                 security::Profile updated = security::Profile::from_json(merged);
                 updated.id = existing->id;
-                if (updated.name == "System Administrator" && !updated.modify_all_data) {
+                // The built-in profiles keep their names: user creation and
+                // signup look them up by name (a renamed "Standard User" made
+                // creating a user dereference null), and the check below
+                // used to go by name too, so renaming dodged it.
+                if (is_builtin_profile(existing->id) && updated.name != existing->name) {
+                    throw errors::bad_request("CANNOT_MODIFY", "Standard profiles can't be renamed; clone one instead");
+                }
+                if (updated.name.empty() ||
+                    (updated.name != existing->name && org.profiles.find_by_name(updated.name) != nullptr)) {
+                    throw errors::invalid_field("name", "Profile names must be unique and non-empty");
+                }
+                if (existing->id == kSystemAdministratorProfileId && !updated.modify_all_data) {
                     throw errors::bad_request("CANNOT_MODIFY", "The System Administrator profile must keep Modify All Data");
                 }
                 org.profiles.put(updated);
@@ -294,7 +321,7 @@ void register_tooling_routes(http::Router& r, ApiContext& ctx) {
 
     r.post(base + "/profiles", authed(ctx, [](http::Request& req) {
                const engine::Principal& who = principal(req);
-               require_customize(who);
+               require_manage_profiles(who);  // a clone of System Administrator is an admin profile
                const json::Value body = body_object(req);
                engine::Org& org = *who.org;
                engine::OrgWriteLock lock(org);

@@ -109,9 +109,13 @@ void Table::index_update(const Record& before, const Record& after) {
     for (auto& [field, idx] : indexes_) {
         const FieldValue& old_value = before.get(field);
         const FieldValue& new_value = after.get(field);
-        if (new_value.is_null() || old_value == new_value) continue;
+        if (old_value == new_value) continue;
+        // Clearing a field must drop its entry too: skipping null new values
+        // left the old one behind, so a cleared unique value stayed "taken",
+        // and a cleared lookup still listed the record under its old parent
+        // (in child subqueries, roll-ups and cascades).
         idx.erase(old_value, before.id);
-        idx.insert(new_value, after.id);
+        idx.insert(new_value, after.id);  // ignores null
     }
 }
 

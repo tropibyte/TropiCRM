@@ -5,6 +5,7 @@
 // Run it while the server is stopped; it opens the same files.
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <shared_mutex>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "app/application.hpp"
+#include "engine/record_service.hpp"
 #include "engine/records.hpp"
 #include "meta/codec.hpp"
 #include "query/executor.hpp"
@@ -166,6 +168,22 @@ int cmd_check(tcrm::Application& app, const std::string& org_id) {
             if (r.is_deleted()) continue;
             for (const tcrm::meta::FieldDef& f : obj->fields) {
                 const tcrm::FieldValue& v = r.get(f.name);
+                if (f.type == tcrm::meta::FieldType::RollupSummary) {
+                    // The usage text promised this check; it wasn't done.
+                    const tcrm::FieldValue want = tcrm::engine::compute_rollup(*org, *obj, f, id);
+                    // Parents saved before counts started at 0 hold null.
+                    const bool empty_zero = v.is_null() && want.is_numeric() && want.as_double() == 0;
+                    bool same = empty_zero || v == want;
+                    if (!same && v.is_numeric() && want.is_numeric()) {
+                        same = std::fabs(v.as_double() - want.as_double()) <=
+                               1e-6 * std::max(1.0, std::fabs(want.as_double()));
+                    }
+                    if (!same) {
+                        report.problem(obj->name + " " + id + ": roll-up " + f.name + " is " + v.to_text() +
+                                       ", its children add up to " + want.to_text());
+                    }
+                    continue;
+                }
                 if (f.required && !f.is_calculated() && !f.system && v.is_null()) {
                     report.problem(obj->name + " " + id + ": required field " + f.name + " is empty");
                 }

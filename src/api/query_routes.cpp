@@ -57,6 +57,30 @@ std::string substitute_refs(const std::string& text, const std::map<std::string,
     }
 }
 
+/// Substitutes references inside a subrequest body. Only string values are
+/// templates, and each is replaced as a value: pasting referenced text into
+/// the body's JSON source let a value containing a quote ("x", "OwnerId":
+/// "...") add fields to the request -- data from one record, written by
+/// someone else, turning into fields set with the caller's permissions.
+json::Value substitute_body_refs(const json::Value& body, const std::map<std::string, json::Value>& results) {
+    switch (body.type()) {
+        case json::Value::Type::String:
+            if (body.as_string().find("@{") == std::string::npos) return body;
+            return json::Value(substitute_refs(body.as_string(), results));
+        case json::Value::Type::Array: {
+            json::Value out = json::Value::array();
+            for (const json::Value& item : body.as_array()) out.push_back(substitute_body_refs(item, results));
+            return out;
+        }
+        case json::Value::Type::Object: {
+            json::Value out = json::Value::object();
+            for (const auto& [k, v] : body.as_object()) out.set(k, substitute_body_refs(v, results));
+            return out;
+        }
+        default: return body;
+    }
+}
+
 }  // namespace
 
 void register_query_routes(http::Router& r, ApiContext& ctx) {
@@ -144,7 +168,7 @@ void register_query_routes(http::Router& r, ApiContext& ctx) {
                        inner.query_string = inner.target.substr(q + 1);
                        inner.query = url::parse_query(inner.query_string);
                    }
-                   if (const json::Value* b = sub.find("body")) inner.body = substitute_refs(b->dump(), results);
+                   if (const json::Value* b = sub.find("body")) inner.body = substitute_body_refs(*b, results).dump();
                    inner.headers = req.headers;
                    inner.headers.set("Content-Type", "application/json");
                    inner.remote_addr = req.remote_addr;

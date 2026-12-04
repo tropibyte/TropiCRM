@@ -296,6 +296,31 @@ void BulkService::run() {
 // happens under mu_ as well. mu_ is never held while calling into the
 // record service, which takes the org lock.
 void BulkService::process(BulkJob& job) {
+    // Run as the user's current self: the job used to keep a copy of their
+    // permissions from when it was created, so a user deactivated or moved to
+    // a lesser profile in the meantime still had their queued job's rows
+    // saved with the old access.
+    std::string refused;
+    {
+        engine::OrgReadLock lock(*job.owner.org);
+        engine::Org& org = *job.owner.org;
+        const auth::User* u = org.users.find(job.owner.user_id);
+        const security::Profile* p = u != nullptr ? org.profiles.find(u->profile_id) : nullptr;
+        if (u == nullptr || !u->active || !org.active()) {
+            refused = "The job's owner is no longer active";
+        } else if (p == nullptr || !p->api_enabled || (!p->bulk_api && !p->modify_all_data)) {
+            refused = "The Bulk API is no longer enabled for the job's owner";
+        } else {
+            job.owner.profile = *p;
+            job.owner.role_id = u->role_id;
+            job.owner.username = u->username;
+            job.owner.timezone = u->timezone;
+        }
+    }
+    if (!refused.empty()) {
+        finish(job, JobState::Failed, refused);
+        return;
+    }
     csv::Reader reader(job.data);
     std::vector<std::string> header;
     if (!reader.next(&header)) {
@@ -361,12 +386,16 @@ void BulkService::process(BulkJob& job) {
                     if (f == nullptr) {
                         throw errors::bad_request("INVALID_FIELD", "Field " + field_names[i] + " no longer exists");
                     }
-                    if (f->name == "Id") {
-                        id = row[i];
-                        continue;
-                    }
+                    // Upsert's key column first: when the key is Id itself,
+                    // the Id branch below took the value and left the key
+                    // empty, so every row failed as a malformed id.
                     if (job.operation == "upsert" && str::iequals(f->name, job.external_id_field)) {
                         ext_value = row[i];
+                        if (f->name == "Id") id = row[i];
+                        continue;
+                    }
+                    if (f->name == "Id") {
+                        id = row[i];
                         continue;
                     }
                     const FieldValue v = meta::value_from_text(*f, row[i]);

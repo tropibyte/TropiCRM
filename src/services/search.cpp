@@ -32,6 +32,38 @@ std::vector<std::string> record_terms(const meta::ObjectDef& obj, const Record& 
 
 }  // namespace
 
+namespace {
+
+/// Whether `r` still matches every search term when only the fields the
+/// caller may read are considered. The index covers every searchable field,
+/// so without this a user could find records by the value of a field hidden
+/// from them by field-level security -- confirming the value one search at
+/// a time -- the same oracle that WHERE clauses on unreadable fields refuse.
+bool matches_readable_fields(const meta::ObjectDef& obj, const Record& r, const engine::AccessChecker& access,
+                             const std::vector<std::string>& terms) {
+    std::vector<std::string> visible;
+    for (const meta::FieldDef& f : obj.fields) {
+        if ((!f.searchable && !f.name_field) || !access.field_readable(obj, f)) continue;
+        const std::string text = r.text(f.name);
+        if (text.empty()) continue;
+        for (std::string& t : tokenize(text)) visible.push_back(std::move(t));
+    }
+    for (size_t i = 0; i < terms.size(); ++i) {
+        const bool prefix = i + 1 == terms.size();  // as in SearchIndex::search
+        bool found = false;
+        for (const std::string& v : visible) {
+            if (v == terms[i] || (prefix && str::istarts_with(v, terms[i]))) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 std::vector<std::string> tokenize(const std::string& text) {
     std::vector<std::string> out;
     const std::string lowered = str::to_lower(text);
@@ -179,6 +211,7 @@ json::Value SearchService::search(const engine::Principal& who, const Options& o
         const storage::Table* t = org.db.find_table(obj->name);
         const Record* r = t ? t->get(h.id) : nullptr;
         if (r == nullptr || r->is_deleted() || !access.can_read(*obj, *r)) continue;
+        if (!matches_readable_fields(*obj, *r, access, terms)) continue;
         json::Value row = json::Value::object();
         row.set("attributes", engine::record_attributes(obj->name, r->id));
         row.set("Id", r->id);

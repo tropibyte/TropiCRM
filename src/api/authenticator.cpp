@@ -88,6 +88,7 @@ LoginResult Authenticator::password_login(const std::string& username, const std
     }
     std::shared_ptr<engine::Org> org = registry_.find_by_username(username);
     bool ok = false;
+    bool hashed = false;
     std::string reason = "authentication failure";
     LoginResult result;
     if (org != nullptr) {
@@ -99,6 +100,7 @@ LoginResult Authenticator::password_login(const std::string& username, const std
             engine::OrgReadLock lock(*org);
             if (const auth::User* user = org->users.find_by_username(username)) stored = *user;
         }
+        hashed = stored.has_value();
         if (stored && org->active() && auth::check_password(*stored, password)) {
             engine::OrgWriteLock lock(*org);
             auth::User* user = org->users.find(stored->id);
@@ -121,6 +123,12 @@ LoginResult Authenticator::password_login(const std::string& username, const std
                 }
             }
         }
+    }
+    if (!hashed) {
+        // An unknown username costs the same PBKDF2 work as a wrong password;
+        // answering it at once told an attacker, by timing alone, which
+        // usernames exist.
+        (void)crypto::pbkdf2_sha256(password, "tropicrm-unknown-user", settings_.pbkdf2_iterations, 32);
     }
     std::lock_guard<std::mutex> lock(mu_);
     if (ok) {

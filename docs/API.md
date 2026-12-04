@@ -255,7 +255,9 @@ Response `201` with a `Location` header:
 ```
 
 `OwnerId` defaults to the caller. Defaults, auto-numbers, formulas and
-roll-ups are filled in by the server.
+roll-ups are filled in by the server. A lookup or master-detail value must
+point at a record the caller can read; otherwise the save fails with
+`INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY`.
 
 Optional headers:
 
@@ -360,6 +362,8 @@ Full-text search across searchable fields. Every term must appear in a
 record for it to match; the last term also matches as a prefix, so partial
 input works for type-ahead. Results are ranked by a TF-IDF style score that
 favours exact and rare terms in short records. `limit` is 1–200 (default 25).
+Only fields the caller can read count towards a match, so search can't be
+used to test the value of a field hidden by field-level security.
 
 ```json
 {
@@ -377,7 +381,9 @@ favours exact and rare terms in short records. `limit` is 1–200 (default 25).
 
 Runs up to 25 subrequests in order. Later subrequests can refer to the
 results of earlier ones with `@{referenceId.field}`. Subrequests can't be
-composite requests themselves.
+composite requests themselves. In a body, references are replaced inside
+string values only, and the referenced text stays text: a quote in it can't
+change the shape of the JSON.
 
 ```json
 {
@@ -514,8 +520,8 @@ record round-robin across its `userIds`.
 | Request | Effect |
 | --- | --- |
 | `GET …/tooling/profiles` | Profiles with their object and field permissions. |
-| `POST …/tooling/profiles` | Clones a profile: `{"name": …, "cloneFrom": "Standard User"}` (by name). |
-| `PATCH …/tooling/profiles/{id}` | Changes object permissions (`read`, `create`, `edit`, `delete`, `viewAll`, `modifyAll`), field permissions (`readable`, `editable`) and system permissions. |
+| `POST …/tooling/profiles` | Clones a profile: `{"name": …, "cloneFrom": "Standard User"}` (by name). Needs *Manage Users*. |
+| `PATCH …/tooling/profiles/{id}` | Changes object permissions (`read`, `create`, `edit`, `delete`, `viewAll`, `modifyAll`), field permissions (`readable`, `editable`) and system permissions. Needs *Manage Users*: profiles grant permissions, so *Customize Application* alone isn't enough. The standard profiles can't be renamed. |
 | `GET …/tooling/roles` | The role hierarchy. |
 | `POST …/tooling/roles` | `{"name": "VP Sales", "parentRoleId": "00E…"}` |
 | `PATCH …/tooling/roles/{id}` | Renames or re-parents a role. Cycles are rejected. |
@@ -602,8 +608,10 @@ share a record.
 }
 ```
 
-`accountId` and `contactId` are optional: without them the lead's company and
-name become a new account and contact. Returns the IDs of the account,
+`accountId` and `contactId` are optional. Without `accountId`, the lead is
+attached to an existing account whose name matches its company, if the
+caller can read one; otherwise the company becomes a new account. Without
+`contactId`, the lead's name becomes a new contact. Returns the IDs of the account,
 contact and opportunity. A converted lead can't be edited or converted again.
 
 ### Merge — `POST …/actions/merge`
@@ -692,6 +700,8 @@ whoever reads it take over the recipient's account.
 ```
 
 A report with `groupings` is a summary report; without, it's tabular.
+A summary report's `grandTotal` is its aggregate over every matching record
+(the average of all records for `AVG`, not a sum of group values).
 Reports always run as the caller, so two users can get different numbers
 from the same report.
 
@@ -794,7 +804,7 @@ The org must enable `webForms` in its settings.
 | `oid` | Org ID (query string or form field). |
 | `retURL` | Where to redirect the browser afterwards: an `http(s)` URL whose host is listed in the org setting `webFormReturnHosts` (`"example.com"`, or `"*.example.com"` for subdomains). Otherwise, or without it, the response is JSON. |
 | `email`, `name` | For cases, stored as `SuppliedEmail` and `SuppliedName`. |
-| any field name | Set on the new record. |
+| any field name | Set on the new record, if it's a field users can set on a new record. Read-only, system and calculated fields, `OwnerId` (leave owners to assignment rules) and `Id` are refused with `INVALID_FIELD_FOR_INSERT_UPDATE`. |
 
 These endpoints are rate limited per client address
 (`limits.public_requests_per_minute`).

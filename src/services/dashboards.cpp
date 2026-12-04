@@ -108,8 +108,13 @@ void validate_dashboard(const engine::Org& org, const engine::Principal& creator
     const std::vector<ReportDef> reports = load_reports(org);
     for (DashboardComponent& c : d->components) {
         if (!valid_display(c.display)) throw errors::invalid_field("display", "Unknown display type " + c.display);
+        // Only reports the creator can see: a private report of someone
+        // else's was accepted, and running the dashboard showed its query.
         bool found = false;
-        for (const ReportDef& r : reports) found = found || r.id == c.report_id;
+        for (const ReportDef& r : reports) {
+            found = found || (r.id == c.report_id &&
+                              (r.is_public || r.owner_id == creator.user_id || creator.profile.modify_all_data));
+        }
         if (!found) throw errors::invalid_field("reportId", "No such report " + c.report_id);
         if (c.title.empty()) c.title = c.report_id;
     }

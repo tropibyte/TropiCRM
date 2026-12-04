@@ -98,6 +98,22 @@ http::Response web_form(ApiContext& ctx, http::Request& req, const std::string& 
         } else if (!fields.contains("LeadSource")) {
             fields.set("LeadSource", "Web");
         }
+        // The record is saved as the system, which may write any field, but
+        // the values come from anonymous visitors: they get only the fields
+        // a user could set on a new record. (Otherwise a form post could set
+        // IsConverted and the Converted* lookups, CreatedById, or pick the
+        // owner and skip the assignment rules.)
+        std::vector<std::string> refused;
+        for (const auto& [key, value] : fields.as_object()) {
+            const meta::FieldDef* f = obj->field(key);
+            if (f != nullptr && (!f->is_createable() || f->name == "OwnerId" || f->name == "Id")) {
+                refused.push_back(f->name);
+            }
+        }
+        if (!refused.empty()) {
+            throw errors::bad_request("INVALID_FIELD_FOR_INSERT_UPDATE",
+                                      "Web forms can't set: " + str::join(refused, ", "), refused);
+        }
         engine::SaveOptions opts;
         opts.allow_duplicates = true;
         created = ctx.records.create_locked(*org, system, *obj, fields, opts);

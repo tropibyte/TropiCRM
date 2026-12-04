@@ -146,7 +146,8 @@ void RecordService::apply_fields(const Org& org, const AccessChecker& access, co
     }
 }
 
-void RecordService::check_references(const Org& org, const ObjectDef& obj, const Record& r, const Record* before) const {
+void RecordService::check_references(const Org& org, const AccessChecker& access, const ObjectDef& obj,
+                                     const Record& r, const Record* before) const {
     for (const FieldDef& f : obj.fields) {
         if (!meta::is_reference_type(f.type) || (f.system && f.name != "OwnerId")) continue;
         const FieldValue& v = r.get(f.name);
@@ -165,6 +166,14 @@ void RecordService::check_references(const Org& org, const ObjectDef& obj, const
         std::optional<Record> ref = load_record(org, id, &target);
         if (!ref || ref->is_deleted() || target == nullptr || !reference_allowed(f, target->name)) {
             throw errors::bad_request("INVALID_CROSS_REFERENCE_KEY", "invalid cross reference id", {f.name});
+        }
+        // Linking to a record takes read access to it, as in Salesforce.
+        // Without this check a user could attach children to records hidden
+        // from them -- changing their roll-ups, inheriting into their
+        // sharing -- and use the error to probe which ids exist.
+        if (!access.can_read(*target, *ref)) {
+            throw errors::bad_request("INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY",
+                                      "insufficient access rights on cross-reference id: " + id, {f.name});
         }
     }
 }
@@ -338,63 +347,102 @@ void RecordService::track_history(Org& org, const Principal& who, const ObjectDe
     }
 }
 
-void RecordService::update_rollups(Org& org, const ObjectDef& child_obj, const Record& child) const {
+void RecordService::recalc_rollup(Org& org, const Principal& who, const ObjectDef& parent_obj, const FieldDef& f,
+                                  const std::string& parent_id, int depth) const {
+    const Record* parent = org.db.table(parent_obj.name).get(parent_id);
+    // A parent in the recycle bin keeps its totals: they are right again
+    // when it and its children are restored together.
+    if (parent == nullptr || parent->is_deleted()) return;
+    const FieldValue result = compute_rollup(org, parent_obj, f, parent_id);
+    if (parent->get(f.name) == result) return;
+    const Record before = *parent;
+    Record updated = before;
+    updated.set(f.name, result);
+    updated.set(sysfield::kSystemModstamp, FieldValue::datetime(timeutil::now_ms()));
+    // Formulas on the parent may read the roll-up.
+    compute_formulas(org, who, parent_obj, &updated, &before);
+    ++updated.version;
+    org.db.put(updated);
+    if (hooks()) hooks()->saved(org, parent_obj, &before, updated);
+    // The parent may itself feed a roll-up further up.
+    refresh_rollups_at(org, who, parent_obj, &before, updated, depth + 1);
+}
+
+void RecordService::refresh_rollups_at(Org& org, const Principal& who, const ObjectDef& child_obj,
+                                       const Record* before, const Record& after, int depth) const {
+    if (depth > 5) return;  // roll-ups of roll-ups, a few levels at most
     for (const ObjectDef* parent_obj : org.schema.objects()) {
         for (const FieldDef& f : parent_obj->fields) {
             if (f.type != FieldType::RollupSummary || f.rollup.child_object != child_obj.name) continue;
-            const FieldValue& link = child.get(f.rollup.relationship_field);
-            if (link.kind() != ValueKind::String) continue;
-            const std::string parent_id = link.as_string();
-            storage::Table& parents = org.db.table(parent_obj->name);
-            const Record* parent = parents.get(parent_id);
-            if (parent == nullptr) continue;
-
-            const storage::Table* children = org.db.find_table(child_obj.name);
-            std::vector<std::string> child_ids;
-            if (const storage::Index* idx = children->index(f.rollup.relationship_field)) {
-                child_ids = idx->find(link);
+            // Both the parent it points at now and, if it moved or was
+            // detached, the one it left: only recalculating the current
+            // parent left the old one counting a child it no longer had.
+            std::vector<std::string> parents;
+            const FieldValue& now = after.get(f.rollup.relationship_field);
+            if (now.kind() == ValueKind::String) parents.push_back(now.as_string());
+            if (before != nullptr) {
+                const FieldValue& was = before->get(f.rollup.relationship_field);
+                if (was.kind() == ValueKind::String && was != now) parents.push_back(was.as_string());
             }
-            const std::string target_currency =
-                parent->text("CurrencyIsoCode").empty() ? org.settings.currency : parent->text("CurrencyIsoCode");
-            int64_t count = 0;
-            double sum = 0;
-            FieldValue min, max;
-            for (const std::string& cid : child_ids) {
-                const Record* c = children->get(cid);
-                if (c == nullptr || c->is_deleted()) continue;
-                ++count;
-                if (f.rollup.op == "COUNT") continue;
-                const FieldValue& v = c->get(f.rollup.field);
-                if (v.is_null()) continue;
-                if (v.is_numeric()) {
-                    double amount = v.as_double();
-                    const FieldDef* src = child_obj.field(f.rollup.field);
-                    if (src != nullptr && src->value_type() == FieldType::Currency) {
-                        const std::string from =
-                            c->text("CurrencyIsoCode").empty() ? org.settings.currency : c->text("CurrencyIsoCode");
-                        amount = convert_currency(org.settings, amount, from, target_currency);
-                    }
-                    sum += amount;
-                    if (min.is_null() || amount < min.as_double()) min = FieldValue::number(amount);
-                    if (max.is_null() || amount > max.as_double()) max = FieldValue::number(amount);
-                } else {
-                    if (min.is_null() || v < min) min = v;
-                    if (max.is_null() || max < v) max = v;
-                }
-            }
-            FieldValue result;
-            if (f.rollup.op == "COUNT") result = FieldValue::integer(count);
-            else if (f.rollup.op == "SUM") result = FieldValue::number(sum);
-            else if (f.rollup.op == "MIN") result = min;
-            else result = max;
-            if (parent->get(f.name) == result) continue;
-            Record updated = *parent;
-            updated.set(f.name, result);
-            updated.set(sysfield::kSystemModstamp, FieldValue::datetime(timeutil::now_ms()));
-            ++updated.version;
-            org.db.put(updated);
+            for (const std::string& parent_id : parents) recalc_rollup(org, who, *parent_obj, f, parent_id, depth);
         }
     }
+}
+
+void RecordService::refresh_rollups(Org& org, const Principal& who, const ObjectDef& child_obj, const Record* before,
+                                    const Record& after) const {
+    refresh_rollups_at(org, who, child_obj, before, after, 0);
+}
+
+FieldValue compute_rollup(const Org& org, const ObjectDef& parent_obj, const FieldDef& f, const std::string& parent_id) {
+    const storage::Table* parents = org.db.find_table(parent_obj.name);
+    const Record* parent = parents ? parents->get(parent_id) : nullptr;
+    const ObjectDef* child_obj = org.schema.object(f.rollup.child_object);
+    const storage::Table* children = org.db.find_table(f.rollup.child_object);
+    std::vector<std::string> child_ids;
+    if (children != nullptr) {
+        if (const storage::Index* idx = children->index(f.rollup.relationship_field)) {
+            child_ids = idx->find(FieldValue::string(parent_id));
+        } else {
+            for (const auto& [cid, c] : children->rows()) {
+                if (c.text(f.rollup.relationship_field) == parent_id) child_ids.push_back(cid);
+            }
+        }
+    }
+    const std::string target_currency = parent == nullptr || parent->text("CurrencyIsoCode").empty()
+                                            ? org.settings.currency
+                                            : parent->text("CurrencyIsoCode");
+    const FieldDef* src = child_obj != nullptr ? child_obj->field(f.rollup.field) : nullptr;
+    int64_t count = 0;
+    double sum = 0;
+    FieldValue min, max;
+    for (const std::string& cid : child_ids) {
+        const Record* c = children->get(cid);
+        // Check the link itself too, not only the index that led here.
+        if (c == nullptr || c->is_deleted() || c->text(f.rollup.relationship_field) != parent_id) continue;
+        ++count;
+        if (f.rollup.op == "COUNT") continue;
+        const FieldValue& v = c->get(f.rollup.field);
+        if (v.is_null()) continue;
+        if (v.is_numeric()) {
+            double amount = v.as_double();
+            if (src != nullptr && src->value_type() == FieldType::Currency) {
+                const std::string from =
+                    c->text("CurrencyIsoCode").empty() ? org.settings.currency : c->text("CurrencyIsoCode");
+                amount = convert_currency(org.settings, amount, from, target_currency);
+            }
+            sum += amount;
+            if (min.is_null() || amount < min.as_double()) min = FieldValue::number(amount);
+            if (max.is_null() || amount > max.as_double()) max = FieldValue::number(amount);
+        } else {
+            if (min.is_null() || v < min) min = v;
+            if (max.is_null() || max < v) max = v;
+        }
+    }
+    if (f.rollup.op == "COUNT") return FieldValue::integer(count);
+    if (f.rollup.op == "SUM") return FieldValue::number(sum);
+    if (f.rollup.op == "MIN") return min;
+    return max;
 }
 
 void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDef& obj, const Record& r,
@@ -497,6 +545,13 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
     draft.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
     draft.set(sysfield::kSystemModstamp, FieldValue::datetime(now));
 
+    if (before == nullptr) {
+        // A new parent has no children: its counts and sums start at 0
+        // rather than empty.
+        for (const FieldDef& f : obj.fields) {
+            if (f.type == FieldType::RollupSummary) draft.set(f.name, compute_rollup(org, obj, f, draft.id));
+        }
+    }
     compute_formulas(org, who, obj, &draft, before);
     check_required(obj, draft);
     check_unique(org, obj, draft);
@@ -518,7 +573,7 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
     draft.version = before == nullptr ? 1 : before->version + 1;
     org.db.put(draft);
     if (before != nullptr) track_history(org, who, obj, *before, draft);
-    update_rollups(org, obj, draft);
+    refresh_rollups(org, who, obj, before, draft);
     if (hooks()) hooks()->saved(org, obj, before, draft);
     if (options.run_workflows) run_workflows(org, who, obj, draft, before);
     const Record* stored = org.db.table(obj.name).get(draft.id);
@@ -540,7 +595,7 @@ Record RecordService::create_locked(Org& org, const Principal& who, const Object
     apply_fields(org, access, obj, fields, Mode::Create, &draft);
     const bool owner_given = !draft.get("OwnerId").is_null();
     apply_defaults(org, who, obj, &draft);
-    check_references(org, obj, draft, nullptr);
+    check_references(org, access, obj, draft, nullptr);
     assign_autonumbers(org, obj, &draft);
     if (options.run_assignment_rules && !owner_given && (obj.name == "Lead" || obj.name == "Case")) {
         run_assignment_rules(org, who, obj, &draft);
@@ -580,7 +635,7 @@ Record RecordService::create(const Principal& who, const std::string& object, co
     obj = &require_object(org, object);
     // Under the exclusive lock: checked under the shared one, a referenced
     // record could be deleted before this one was saved.
-    check_references(org, *obj, draft, nullptr);
+    check_references(org, AccessChecker(org, who), *obj, draft, nullptr);
     // Auto-numbers advance the org's counters and write them to the log, so
     // they need the exclusive lock (under the shared one above, concurrent
     // creates raced on both).
@@ -618,7 +673,7 @@ Record RecordService::update_locked(Org& org, const Principal& who, const Object
     if (draft.get("OwnerId") != before.get("OwnerId") && !access.can_delete(obj, before)) {
         throw errors::forbidden("Only the owner, their managers or an administrator can transfer this record");
     }
-    check_references(org, obj, draft, &before);
+    check_references(org, access, obj, draft, &before);
     apply_standard_behavior(org, obj, &draft, &before, fields);
     Record saved = save(org, who, obj, std::move(draft), &before, options);
     savepoint.release();
@@ -730,7 +785,8 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
         storage::Table& t = org.db.table(cur_obj->name);
         const Record* rec = t.get(cur_id);
         if (rec == nullptr || rec->is_deleted()) continue;
-        Record deleted = *rec;
+        const Record was = *rec;
+        Record deleted = was;
         deleted.set(sysfield::kIsDeleted, FieldValue::boolean(true));
         deleted.set(sysfield::kLastModifiedDate, FieldValue::datetime(now));
         deleted.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
@@ -738,6 +794,8 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
         ++deleted.version;
         org.db.put(deleted);
         if (hooks()) hooks()->deleted(org, *cur_obj, deleted);
+        // Its parent's roll-ups no longer count it.
+        refresh_rollups(org, who, *cur_obj, &was, deleted);
 
         for (const meta::ChildRelationship& rel : cur_obj->children) {
             const ObjectDef* child_obj = org.schema.object(rel.child_object);
@@ -752,10 +810,12 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
                 if (rel.delete_rule == meta::DeleteRule::Cascade) {
                     pending.emplace_back(child_obj, cid);
                 } else if (rel.delete_rule == meta::DeleteRule::SetNull) {
-                    Record updated = *child;
+                    const Record was = *child;
+                    Record updated = was;
                     updated.set(rel.field, FieldValue::null());
                     ++updated.version;
                     org.db.put(updated);
+                    refresh_rollups(org, who, *child_obj, &was, updated);
                 }
             }
         }
@@ -782,10 +842,13 @@ Record RecordService::undelete(const Principal& who, const std::string& id) {
     if (rec == nullptr) throw errors::not_found();
     if (!rec->is_deleted()) throw errors::bad_request("UNDELETE_FAILED", "Entity is not in the recycle bin");
     AccessChecker access(org, who);
+    // Restoring takes the same object permission as deleting.
+    access.require_object(*obj, ObjectOp::Delete);
     if (!access.can_delete(*obj, *rec)) throw errors::forbidden();
 
     const std::string batch = rec->text(kDeleteBatch);
     Record restored;
+    std::vector<std::pair<const ObjectDef*, Record>> restored_all;
     for (const ObjectDef* o : org.schema.objects()) {
         storage::Table* t = &org.db.table(o->name);
         std::vector<Record> to_restore;
@@ -802,8 +865,12 @@ Record RecordService::undelete(const Principal& who, const std::string& id) {
             org.db.put(r);
             if (hooks()) hooks()->undeleted(org, *o, r);
             if (r.id == id18) restored = r;
+            restored_all.emplace_back(o, r);
         }
     }
+    // Once everything in the batch is back, their parents count them again.
+    for (const auto& [o, r] : restored_all) refresh_rollups(org, who, *o, nullptr, r);
+    if (const Record* now = table.get(id18)) restored = *now;
     scope.commit();
     return restored;
 }

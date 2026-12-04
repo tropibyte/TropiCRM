@@ -118,11 +118,15 @@ void register_user_routes(http::Router& r, ApiContext& ctx) {
                    if (u.username.find('@') == std::string::npos) {
                        throw errors::invalid_field("username", "Usernames must look like email addresses");
                    }
-                   u.profile_id = org.profiles.find_by_name("Standard User")->id;
+                   // Look up by the built-in id, not the name (names can change).
+                   const security::Profile* standard = org.profiles.find("00e000000000002AAA");
+                   if (standard == nullptr) standard = org.profiles.find_by_name("Standard User");
+                   if (standard != nullptr) u.profile_id = standard->id;
                    u.timezone = org.settings.timezone;
                    u.created_at = timeutil::now_ms();
                    apply_user_fields(org, body, &u);
                    if (u.last_name.empty()) throw errors::invalid_field("lastName", "Last name is required");
+                   if (u.profile_id.empty()) throw errors::invalid_field("profileName", "A profile is required");
                    const std::string password = body.get_string("password");
                    if (!password.empty()) {
                        std::string reason;

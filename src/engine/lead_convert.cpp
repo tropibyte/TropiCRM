@@ -28,13 +28,18 @@ void copy_if_set(const Record& from, const char* from_field, json::Value* to, co
     }
 }
 
-/// Looks for an existing account with the lead's company name. Runs in
-/// system mode so that a rep converting a lead attaches it to the
-/// company's account even if someone else owns it.
+/// Looks for an existing account with the lead's company name among the
+/// accounts the converting user can see. (It used to search in system mode,
+/// which attached the new contact to an account the user couldn't read and
+/// returned that account's id; linking to a record now needs read access,
+/// as does passing an accountId explicitly.)
 std::string find_matching_account(const Org& org, const Principal& who, const std::string& company) {
-    const Principal system = Principal::system_for(who.org, who.user_id);
-    const query::Query q = query::parse("SELECT Id FROM Account WHERE Name = '" + company + "' LIMIT 1");
-    query::Executor ex(org, system);
+    // The company is data, so it's quoted as a literal: pasted into the
+    // query, an apostrophe ("O'Brien") broke conversion, and a crafted name
+    // ("x' OR Name != '") matched any account at all.
+    const query::Query q =
+        query::parse("SELECT Id FROM Account WHERE Name = " + query::quote_literal(company) + " LIMIT 1");
+    query::Executor ex(org, who);
     const std::vector<std::string> found = ex.matching_ids(q, false);
     return found.empty() ? std::string() : found[0];
 }

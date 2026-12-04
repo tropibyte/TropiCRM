@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #include "util/strutil.hpp"
 
@@ -348,7 +349,11 @@ std::string Value::get_string(std::string_view key, const std::string& fallback)
 int64_t Value::get_int(std::string_view key, int64_t fallback) const {
     const Value* v = find(key);
     if (!v || !v->is_number()) return fallback;
-    return v->is_int_ ? v->int_ : static_cast<int64_t>(v->num_);
+    if (v->is_int_) return v->int_;
+    // Converting a double outside int64's range is undefined; clamp instead.
+    if (!(v->num_ > -9.2e18)) return std::numeric_limits<int64_t>::min();
+    if (!(v->num_ < 9.2e18)) return std::numeric_limits<int64_t>::max();
+    return static_cast<int64_t>(v->num_);
 }
 
 double Value::get_double(std::string_view key, double fallback) const {
@@ -410,6 +415,7 @@ const char* Value::type_name(Type t) {
 }
 
 void write_string(std::string& out, std::string_view s) {
+    static const char kHex[] = "0123456789abcdef";
     out += '"';
     for (char c : s) {
         switch (c) {
@@ -418,7 +424,21 @@ void write_string(std::string& out, std::string_view s) {
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default: out += c; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            default:
+                // Every other control character must be escaped too. Written
+                // raw (the parser accepts them escaped in a field value), the
+                // response wasn't valid JSON, and the record's log and
+                // snapshot lines failed to parse at startup and were dropped.
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    out += "\\u00";
+                    out += kHex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+                    out += kHex[static_cast<unsigned char>(c) & 0xF];
+                } else {
+                    out += c;
+                }
+                break;
         }
     }
     out += '"';
@@ -435,8 +455,16 @@ void Value::dump_to(std::string& out, bool pretty, int indent) const {
                 // JSON has no NaN or Infinity; writing them made snapshot and
                 // log lines unparseable.
                 out += "null";
+            } else if (num_ == std::floor(num_) && std::fabs(num_) < 9.007199254740992e15) {
+                out += str::format_double(num_);  // integral: no exponent, no ".0"
             } else {
-                out += str::format_double(num_, 15);
+                // The shortest text that reads back as the same double.
+                // "%.15f" lost small values (1e-20 became 0), printed noise
+                // (123.456 as 123.456000000000003) and cut large ones off at
+                // its 64-byte buffer (1e70 came back as 1e62).
+                char buf[32];
+                const auto [end, ec] = std::to_chars(buf, buf + sizeof buf, num_);
+                out.append(buf, ec == std::errc() ? end : buf);
             }
             break;
         case Type::String: write_string(out, str_); break;

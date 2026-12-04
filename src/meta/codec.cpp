@@ -201,13 +201,12 @@ FieldValue value_from_text(const FieldDef& f, std::string_view text) {
         case FieldType::Percent: {
             std::string t(str::trim(text));
             if (!t.empty() && t.back() == '%') t.pop_back();
-            try {
-                return number_value(f, std::stod(t));
-            } catch (const std::invalid_argument&) {
-                throw type_error(f, "a number");
-            } catch (const std::out_of_range&) {
-                throw type_error(f, "a number");
-            }
+            // The whole cell must be the number. std::stod read a prefix
+            // ("12abc" imported as 12), accepted hex ("0x10" as 16) and
+            // followed the C locale's decimal point.
+            double d = 0;
+            if (!str::parse_double(str::trim(t), &d)) throw type_error(f, "a number");
+            return number_value(f, d);
         }
         case FieldType::Checkbox: {
             const std::string t = str::to_lower(str::trim(text));

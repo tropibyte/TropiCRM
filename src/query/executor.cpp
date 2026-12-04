@@ -511,9 +511,21 @@ std::vector<const Record*> Executor::candidates(const meta::ObjectDef& obj, cons
     if (q.where) {
         const Condition& w = *q.where;
         auto usable = [&](const Condition& c) {
-            return c.kind == Condition::Kind::Compare && c.op == "=" && c.field.simple() && c.aggregate.empty() &&
-                   c.values[0].kind == Operand::Kind::Value && !c.values[0].value.is_null() &&
-                   table->index(obj.field(c.field.last()) ? obj.field(c.field.last())->name : "") != nullptr;
+            if (c.kind != Condition::Kind::Compare || c.op != "=" || !c.field.simple() || !c.aggregate.empty() ||
+                c.values[0].kind != Operand::Kind::Value || c.values[0].value.is_null()) {
+                return false;
+            }
+            const meta::FieldDef* f = obj.field(c.field.last());
+            if (f == nullptr || table->index(f->name) == nullptr) return false;
+            // Text equality is case-insensitive (compare() uses icompare), but
+            // index keys are exact, so an index lookup missed "ABC" for 'abc'
+            // and the answer depended on whether the field was indexed. Ids
+            // are compared exactly and can use it; so can non-text values.
+            const meta::FieldType t = f->value_type();
+            // A date compared with a date-time matches midnight, which an
+            // index of date-times can't look up either.
+            if (t == meta::FieldType::DateTime && c.values[0].value.kind() == ValueKind::Date) return false;
+            return !is_text_like(t) || meta::is_reference_type(f->type) || t == meta::FieldType::Id;
         };
         if (usable(w)) {
             eq = &w;
@@ -592,18 +604,44 @@ void Executor::sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& or
     for (size_t i = 0; i < decorated.size(); ++i) (*rows)[i] = decorated[i].second;
 }
 
-json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub) {
-    const meta::ChildRelationship* rel = nullptr;
+const meta::ChildRelationship& Executor::child_relationship(const meta::ObjectDef& parent, const Query& sub) const {
     for (const meta::ChildRelationship& c : parent.children) {
-        if (str::iequals(c.relationship_name, sub.from)) {
-            rel = &c;
-            break;
+        if (str::iequals(c.relationship_name, sub.from)) return c;
+    }
+    throw errors::bad_request("INVALID_TYPE", "Didn't understand relationship '" + sub.from + "' in FROM part of "
+                                              "query call");
+}
+
+void Executor::bind_subqueries(const meta::ObjectDef& obj, const Query& q) {
+    // A subquery's clauses get the same checks as the outer query's, before
+    // any data is read. They used to be checked only as rows were built, and
+    // not at all for WHERE: an aggregate there ("WHERE COUNT() > 1") had no
+    // field and crashed the server, and a date literal compared with a text
+    // field threw an internal error.
+    for (const SelectItem& item : q.select) {
+        if (item.kind != SelectItem::Kind::Subquery) continue;
+        const Query& sub = *item.subquery;
+        const meta::ChildRelationship& rel = child_relationship(obj, sub);
+        const meta::ObjectDef* child = org_.schema.object(rel.child_object);
+        if (child == nullptr) throw errors::internal("relationship target missing: " + rel.child_object);
+        access_.require_object(*child, engine::ObjectOp::Read);
+        if (sub.is_aggregate() || sub.having) {
+            throw errors::malformed_query("aggregates, GROUP BY and HAVING can't be used in a relationship subquery");
         }
+        if (sub.where) bind_condition(*child, *sub.where, false);
+        for (const SelectItem& s : sub.select) {
+            if (s.kind == SelectItem::Kind::Field) resolve(*child, s.path, true);
+        }
+        for (const OrderItem& o : sub.order_by) {
+            if (!o.aggregate.empty()) throw errors::malformed_query("ORDER BY an aggregate needs GROUP BY");
+            resolve(*child, o.path, true);
+        }
+        bind_subqueries(*child, sub);
     }
-    if (rel == nullptr) {
-        throw errors::bad_request("INVALID_TYPE", "Didn't understand relationship '" + sub.from + "' in FROM part of "
-                                                  "query call");
-    }
+}
+
+json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub) {
+    const meta::ChildRelationship* rel = &child_relationship(parent, sub);
     const meta::ObjectDef* child = org_.schema.object(rel->child_object);
     access_.require_object(*child, engine::ObjectOp::Read);
     const storage::Table* table = org_.db.find_table(child->name);
@@ -620,13 +658,21 @@ json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r,
     }
     for (const std::string& id : ids_found) {
         const Record* c = table->get(id);
-        if (c == nullptr || c->is_deleted()) continue;
+        // The link is checked on the record itself, not only through the
+        // index that found it.
+        if (c == nullptr || c->is_deleted() || c->text(rel->field) != r.id) continue;
         if (sub.where && !eval(*child, *sub.where, *c)) continue;
         if (!access_.can_read(*child, *c)) continue;
         rows.push_back(c);
     }
     if (rows.empty()) return json::Value();
     sort(*child, sub.order_by, &rows);
+    // OFFSET was parsed but ignored here.
+    if (sub.offset > 0) {
+        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(
+                                                     std::min(rows.size(), static_cast<size_t>(sub.offset))));
+        if (rows.empty()) return json::Value();
+    }
     if (sub.limit >= 0 && static_cast<int64_t>(rows.size()) > sub.limit) rows.resize(static_cast<size_t>(sub.limit));
     json::Value out = json::Value::object();
     out.set("totalSize", rows.size());
@@ -965,6 +1011,7 @@ QueryResult Executor::run(const Query& q, const ExecOptions& options, CursorStor
     for (const SelectItem& s : q.select) {
         if (s.kind == SelectItem::Kind::Field) resolve(*obj, s.path, true);
     }
+    bind_subqueries(*obj, q);
 
     std::vector<const Record*> rows = filter(*obj, q, include_deleted);
     sort(*obj, q.order_by, &rows);

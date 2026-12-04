@@ -41,6 +41,14 @@ void RoleHierarchy::put(Role role) {
         throw errors::invalid_field("ParentRoleId", "No such role: " + role.parent_id);
     }
     if (role.parent_id == role.id) throw errors::invalid_field("ParentRoleId", "A role can't be its own parent");
+    // Nor below one of its own subordinates: the loop made is_above() spin
+    // forever, holding the org's lock, on the next record access check.
+    if (!role.parent_id.empty()) {
+        const std::vector<std::string> below = role_and_subordinates(role.id);
+        if (std::find(below.begin(), below.end(), role.parent_id) != below.end()) {
+            throw errors::invalid_field("ParentRoleId", "A role can't report to one of its own subordinates");
+        }
+    }
     for (Role& existing : roles_) {
         if (existing.id == role.id) {
             existing = std::move(role);
@@ -63,7 +71,9 @@ void RoleHierarchy::remove(const std::string& id) {
 bool RoleHierarchy::is_above(const std::string& manager_role, const std::string& subordinate_role) const {
     if (manager_role.empty() || subordinate_role.empty()) return false;
     std::string cur = subordinate_role;
-    while (!cur.empty()) {
+    // put() refuses cycles; the step limit also covers data stored before
+    // it did.
+    for (size_t steps = 0; !cur.empty() && steps <= roles_.size(); ++steps) {
         if (cur == manager_role) return true;
         const Role* r = find(cur);
         if (r == nullptr) return false;

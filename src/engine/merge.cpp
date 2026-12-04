@@ -11,6 +11,7 @@
 #include "model/errors.hpp"
 #include "util/id.hpp"
 #include "util/log.hpp"
+#include "util/strutil.hpp"
 #include "util/time.hpp"
 #include "engine/transaction.hpp"
 
@@ -68,11 +69,18 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         std::vector<const meta::FieldDef*> links;
         for (const meta::FieldDef& f : child_obj->fields) {
             if (!meta::is_reference_type(f.type) || f.system || f.name == "OwnerId") continue;
-            if (f.reference_to == "*" || f.reference_to.find(obj->name) != std::string::npos) links.push_back(&f);
+            // The field may point at this object: "*", or the name in its
+            // comma-separated list. (A substring test also took fields
+            // pointing at, say, "AccountPlan__c" for "Account".)
+            bool points_here = f.reference_to == "*";
+            for (const std::string& target : str::split_trimmed(f.reference_to, ',')) {
+                points_here = points_here || str::iequals(target, obj->name);
+            }
+            if (points_here) links.push_back(&f);
         }
         if (links.empty()) continue;
         storage::Table& ct = org.db.table(child_obj->name);
-        std::vector<Record> changed;
+        std::vector<std::pair<Record, Record>> changed;  // before, after
         for (const auto& [cid, child] : ct.rows()) {
             bool touched = false;
             Record copy = child;
@@ -86,18 +94,22 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
             if (touched) {
                 copy.set(sysfield::kSystemModstamp, FieldValue::datetime(now));
                 ++copy.version;
-                changed.push_back(std::move(copy));
+                changed.emplace_back(child, std::move(copy));
             }
         }
-        for (Record& c : changed) {
-            org.db.put(c);
+        for (const auto& [before, after] : changed) {
+            org.db.put(after);
+            if (records.hooks()) records.hooks()->saved(org, *child_obj, &before, after);
+            // The master's roll-ups now count the moved children.
+            records.refresh_rollups(org, who, *child_obj, &before, after);
             ++result.reparented;
         }
     }
 
     // 3. Duplicates go to the recycle bin.
     for (const std::string& id : dups) {
-        Record dup = *table.get(id);
+        const Record was = *table.get(id);
+        Record dup = was;
         dup.set(sysfield::kIsDeleted, FieldValue::boolean(true));
         dup.set(sysfield::kLastModifiedDate, FieldValue::datetime(now));
         dup.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
@@ -105,6 +117,7 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         ++dup.version;
         org.db.put(dup);
         if (records.hooks()) records.hooks()->deleted(org, *obj, dup);
+        records.refresh_rollups(org, who, *obj, &was, dup);
         result.merged_ids.push_back(id);
     }
     scope.commit();

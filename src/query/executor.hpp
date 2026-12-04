@@ -106,6 +106,8 @@ private:
     void sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& order, std::vector<const Record*>* rows);
 
     json::Value build_row(const meta::ObjectDef& obj, const Record& r, const Query& q);
+    const meta::ChildRelationship& child_relationship(const meta::ObjectDef& parent, const Query& sub) const;
+    void bind_subqueries(const meta::ObjectDef& obj, const Query& q);
     json::Value child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub);
     QueryResult run_aggregate(const meta::ObjectDef& obj, const Query& q, bool include_deleted);
 

@@ -339,14 +339,20 @@ created and the events it queued are all undone.
 8. **Duplicate check** (Email or Name) when the org enables it.
 9. **Store** the record (WAL append and in-memory table update).
 10. **Field history** for tracked fields.
-11. **Roll-ups** on master records are recalculated.
+11. **Roll-ups** are recalculated on the parent the record points at and,
+    if it moved or was detached, on the parent it left; the parent's
+    formulas are recomputed with them, and roll-ups of roll-ups follow
+    (a few levels up).
 12. **Hooks** notify the search index and other listeners.
 13. **Workflow rules** run; their field updates re-enter the pipeline.
 
 Deletes check access and delete rules, cascade to master-detail children,
 clear or block lookups, and move records to the recycle bin
-(`IsDeleted = true`). Undelete reverses this for the record and the children
-deleted with it.
+(`IsDeleted = true`), updating their parents' roll-ups. Undelete reverses
+this for the record and the children deleted with it, and recounts their
+parents once everything is back. Merges update the master's roll-ups as
+they move the duplicates' children. `tropicrm-admin check` recomputes every
+roll-up and reports any that differ.
 
 ## Formulas (`src/formula`)
 
