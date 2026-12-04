@@ -377,7 +377,20 @@ TEST(formula, regex_engine) {
     CHECK(!match("(a|b)*c", std::string(200000, 'a')));
     CHECK(!match("(a+)+b", std::string(200000, 'a')));
     CHECK(match("(x+x+)+y", std::string(5000, 'x') + "y"));
-    CHECK(ms_since(started) < 5000);
+    // Linear time finishes well within this; sanitizer builds run several
+    // times slower, and ctest -j runs other suites alongside.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    constexpr int64_t kBudgetMs = 30000;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    constexpr int64_t kBudgetMs = 30000;
+#else
+    constexpr int64_t kBudgetMs = 5000;
+#endif
+#else
+    constexpr int64_t kBudgetMs = 5000;
+#endif
+    CHECK(ms_since(started) < kBudgetMs);
 
     // Same answers as std::regex (ECMAScript) on random short inputs.
     const std::vector<std::string> patterns = {"a*b",       "(ab|a)*b?",   "[a-c]+",     "a{2,3}c?",   "(?:a|b)c*",
