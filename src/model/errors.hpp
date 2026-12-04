@@ -53,8 +53,8 @@ inline ApiError forbidden(const std::string& message = "insufficient access righ
     return ApiError(403, "INSUFFICIENT_ACCESS", message);
 }
 
-inline ApiError conflict(const std::string& code, const std::string& message) {
-    return ApiError(409, code, message);
+inline ApiError conflict(const std::string& code, const std::string& message, std::vector<std::string> fields = {}) {
+    return ApiError(409, code, message, std::move(fields));
 }
 
 inline ApiError limit_exceeded(const std::string& message) {

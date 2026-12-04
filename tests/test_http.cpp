@@ -209,3 +209,23 @@ TEST(http_server, serves_requests_over_tcp) {
     server.stop();
     CHECK(server.requests_served() >= 1);
 }
+
+TEST(http_server, stop_closes_listener_promptly) {
+    http::ServerOptions opts;
+    opts.host = "127.0.0.1";
+    opts.port = 0;
+    opts.workers = 1;
+    for (int i = 0; i < 5; ++i) {
+        http::Server server(opts, [](http::Request&) { return http::Response::no_content(); });
+        std::string err;
+        REQUIRE(server.start(&err));
+        const int port = server.port();
+        const auto started = std::chrono::steady_clock::now();
+        server.stop();
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        CHECK(elapsed < std::chrono::seconds(2));
+        // The listener is closed once stop() returns.
+        CHECK(!net::connect_tcp("127.0.0.1", port, 500, &err).valid());
+        server.stop();  // idempotent
+    }
+}

@@ -6,6 +6,13 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "util/log.hpp"
 #include "util/strutil.hpp"
@@ -35,8 +42,8 @@ uint32_t crc32(std::string_view data) {
 bool Wal::open(const std::string& path, std::string* error) {
     close();
     path_ = path;
-    out_.open(path, std::ios::binary | std::ios::app);
-    if (!out_.is_open()) {
+    out_ = std::fopen(path.c_str(), "ab");
+    if (out_ == nullptr) {
         if (error) *error = "cannot open log " + path;
         return false;
     }
@@ -44,31 +51,48 @@ bool Wal::open(const std::string& path, std::string* error) {
 }
 
 void Wal::close() {
-    if (out_.is_open()) {
-        out_.flush();
-        out_.close();
+    if (out_ != nullptr) {
+        std::fflush(out_);
+        std::fclose(out_);
+        out_ = nullptr;
     }
 }
 
-bool Wal::append(const json::Value& entry) {
-    if (!out_.is_open()) return false;
+bool Wal::flush_to_disk() {
+    if (std::fflush(out_) != 0) return false;
+    if (!sync_) return true;
+    ++syncs_;
+#ifdef _WIN32
+    return _commit(_fileno(out_)) == 0;
+#else
+    return fsync(fileno(out_)) == 0;
+#endif
+}
+
+bool Wal::append(const json::Value& entry, bool force_to_disk) {
+    if (out_ == nullptr) return false;
     const std::string body = entry.dump();
     char head[32];
     std::snprintf(head, sizeof head, "%08x %zu ", crc32(body), body.size());
-    out_ << head << body << '\n';
-    out_.flush();
+    const std::string line = head + body + "\n";
+    const bool written = std::fwrite(line.data(), 1, line.size(), out_) == line.size();
     ++entries_;
-    return static_cast<bool>(out_);
+    if (!force_to_disk) return std::fflush(out_) == 0 && written;
+    return flush_to_disk() && written;
 }
 
 bool Wal::reset(std::string* error) {
-    out_.close();
-    out_.open(path_, std::ios::binary | std::ios::trunc);
-    if (!out_.is_open()) {
+    close();
+    out_ = std::fopen(path_.c_str(), "wb");
+    if (out_ == nullptr) {
         if (error) *error = "cannot truncate log " + path_;
         return false;
     }
     entries_ = 0;
+    if (!flush_to_disk()) {
+        if (error) *error = "cannot sync log " + path_;
+        return false;
+    }
     return true;
 }
 

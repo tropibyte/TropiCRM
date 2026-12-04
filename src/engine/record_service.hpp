@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "engine/access.hpp"
@@ -60,7 +63,11 @@ class RecordService {
 public:
     explicit RecordService(RecordHooks* hooks = nullptr) : hooks_(hooks) {}
 
-    // Public entry points; each takes the org lock itself.
+    // Public entry points. Each takes the org lock itself and is atomic: it
+    // runs in a transaction of its own (see AtomicScope), or in a savepoint
+    // of the calling thread's transaction, so a failure at any step --
+    // validation, a roll-up, a workflow action -- undoes every change it made
+    // and no record events are delivered for it.
     Record create(const Principal& who, const std::string& object, const json::Value& fields,
                   const SaveOptions& options = {});
     Record update(const Principal& who, const std::string& object, const std::string& id, const json::Value& fields,
@@ -90,23 +97,53 @@ public:
     size_t purge_expired(Org& org, int64_t now_ms);
 
     // Building blocks for callers that already hold the org's unique lock
-    // (lead conversion, workflow actions, bulk jobs).
+    // (lead conversion, workflow actions, merges). Inside a transaction
+    // each is undone by itself if it fails; outside one, changes made before
+    // the failure stay.
     Record create_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const json::Value& fields,
                          const SaveOptions& options);
     Record update_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const std::string& id,
                          const json::Value& fields, const SaveOptions& options);
     void remove_locked(Org& org, const Principal& who, const meta::ObjectDef& obj, const std::string& id);
 
-    RecordHooks* hooks() const { return hooks_; }
+    /// Recalculates the roll-up summary fields that `child` feeds: on the
+    /// parent it points at now and, when `before` pointed elsewhere, on that
+    /// one too. Callers that change records directly (merge, delete,
+    /// undelete) use it; saves through this service call it themselves.
+    void refresh_rollups(Org& org, const Principal& who, const meta::ObjectDef& child_obj, const Record* before,
+                         const Record& after) const;
+
+    /// Runs the time-based workflow actions that are due, as each record's
+    /// owner (a system principal). Each re-checks its rule's criteria first.
+    /// Returns how many ran.
+    size_t run_time_triggers(const std::shared_ptr<Org>& org, int64_t now_ms);
+
+    /// Time-based workflow actions waiting to run. Caller holds the org lock.
+    static std::vector<QueuedWorkflowAction> workflow_queue(const Org& org);
+
+    /// Drops waiting actions of a rule (of one record, or all when
+    /// `record_id` is empty). Caller holds the org's exclusive lock.
+    void unschedule_time_triggers(Org& org, const std::string& rule_id, const std::string& record_id) const;
+
+    /// Where record events go: inside an OrgTransaction, a queue delivered
+    /// on commit; otherwise the real hooks.
+    RecordHooks* hooks() const;
+    /// The real hooks, whatever the current transaction.
+    RecordHooks* real_hooks() const { return hooks_; }
 
 private:
-    enum class Mode { Create, Update, Upsert };
+    enum class Mode { Create, Update };
+
+    UpsertResult upsert_locked(Org& org, const Principal& who, const std::string& object,
+                               const std::string& external_field, const std::string& external_value,
+                               const json::Value& fields, const SaveOptions& options);
 
     static const meta::ObjectDef& require_object(const Org& org, std::string_view name);
 
     void apply_fields(const Org& org, const AccessChecker& access, const meta::ObjectDef& obj,
                       const json::Value& fields, Mode mode, Record* draft) const;
-    void check_references(const Org& org, const meta::ObjectDef& obj, const Record& r, const Record* before) const;
+    void check_references(const Org& org, const AccessChecker& access, const meta::ObjectDef& obj, const Record& r,
+                          const Record* before) const;
     void apply_defaults(const Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r) const;
     void assign_autonumbers(Org& org, const meta::ObjectDef& obj, Record* r) const;
     void compute_formulas(const Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r,
@@ -119,9 +156,16 @@ private:
     void run_assignment_rules(Org& org, const Principal& who, const meta::ObjectDef& obj, Record* r) const;
     void track_history(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& before,
                        const Record& after) const;
-    void update_rollups(Org& org, const meta::ObjectDef& child_obj, const Record& child) const;
+    void recalc_rollup(Org& org, const Principal& who, const meta::ObjectDef& parent_obj, const meta::FieldDef& field,
+                       const std::string& parent_id, int depth) const;
+    void refresh_rollups_at(Org& org, const Principal& who, const meta::ObjectDef& child_obj, const Record* before,
+                            const Record& after, int depth) const;
     void run_workflows(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& r,
                        const Record* before);
+    void execute_actions(Org& org, const Principal& who, const meta::ObjectDef& obj, const Record& r,
+                         const Record* before, const WorkflowRule& rule, const std::vector<WorkflowAction>& actions,
+                         const char* event, json::Value* updates);
+    void schedule_time_triggers(Org& org, const WorkflowRule& rule, const Record& r, bool fired) const;
 
     Record save(Org& org, const Principal& who, const meta::ObjectDef& obj, Record draft, const Record* before,
                 const SaveOptions& options);
@@ -129,14 +173,25 @@ private:
     RecordHooks* hooks_;
 };
 
+/// The value roll-up summary field `field` of `parent_obj` should have for the
+/// parent record `parent_id`: computed from its live (not deleted) children.
+/// Shared by the save pipeline and tropicrm-admin's consistency check.
+FieldValue compute_rollup(const Org& org, const meta::ObjectDef& parent_obj, const meta::FieldDef& field,
+                          const std::string& parent_id);
+
 /// Applies the built-in behavior of standard objects (opportunity stages,
 /// case status, task completion, SLA dates...). Defined in behaviors.cpp.
 void apply_standard_behavior(const Org& org, const meta::ObjectDef& obj, Record* r, const Record* before,
                              const json::Value& requested);
 
-/// Adds `hours` of business time to `start_ms` using the org's business
-/// hours.
-int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh);
+/// Refuses deleting records that the standard objects protect (activated
+/// orders and contracts, the standard price book). Defined in behaviors.cpp.
+void check_standard_delete(const Org& org, const meta::ObjectDef& obj, const Record& r);
+
+/// Adds `hours` of business time to `start_ms`, with business hours read in
+/// the org's time zone `tz`. Returns `start_ms` if the business hours contain
+/// no time at all (no workdays, or an empty daily window).
+int64_t add_business_hours(int64_t start_ms, int hours, const BusinessHours& bh, const timeutil::TimeZone& tz);
 
 /// Converts an amount from one currency to another using the org's rates.
 double convert_currency(const OrgSettings& settings, double amount, const std::string& from, const std::string& to);

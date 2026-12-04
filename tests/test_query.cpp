@@ -112,6 +112,35 @@ TEST(query_parser, rejects_bad_syntax) {
     }
 }
 
+TEST(query_parser, nesting_limit) {
+    auto rejected = [](const std::string& text) {
+        try {
+            query::parse(text);
+        } catch (const ApiError& e) {
+            return e.code() == "MALFORMED_QUERY" && std::string(e.what()).find("nested too deeply") != std::string::npos;
+        }
+        return false;
+    };
+    auto repeat = [](const std::string& s, size_t n) {
+        std::string out;
+        for (size_t i = 0; i < n; ++i) out += s;
+        return out;
+    };
+    const std::string base = "SELECT Id FROM Account WHERE ";
+    const size_t max = query::kMaxNesting;
+    query::parse(base + std::string(max, '(') + "Name = 'x'" + std::string(max, ')'));
+    CHECK(rejected(base + std::string(max + 1, '(') + "Name = 'x'" + std::string(max + 1, ')')));
+    // Deep inputs that still fit under the parser's 100,000-character cap on
+    // query length (tens of MB of stack without the nesting limit).
+    CHECK(rejected(base + std::string(45000, '(') + "Name = 'x'" + std::string(45000, ')')));
+    CHECK(rejected(base + repeat("NOT ", 20000) + "Name = 'x'"));
+    CHECK(rejected(repeat("SELECT Id, (", 3000) + "SELECT Id FROM Contacts" + repeat(") FROM Account", 3000)));
+    // AND/OR chains are flat, so long ones are fine.
+    const query::Query q = query::parse(base + "Name = 'a'" + repeat(" OR Name = 'a'", 5000));
+    REQUIRE(q.where.has_value());
+    CHECK_EQ(q.where->children.size(), size_t{5001});
+}
+
 TEST(query_parser, quote_literal_round_trips) {
     const std::string tricky = "O'Brien \\ \"Quoted\"\nLine";
     const query::Query q = query::parse("SELECT Id FROM Account WHERE Name = " + query::quote_literal(tricky));
@@ -283,6 +312,45 @@ TEST(query_exec, cursor_pagination) {
     CHECK_EQ(second.json.get_bool("done", false), true);
     // A cursor can be read once.
     CHECK_EQ(f.api.get(next, f.admin_token).status, 400);
+}
+
+TEST(query_exec, cursors_belong_to_their_user) {
+    Fixture f;
+    for (int i = 0; i < 210; ++i) f.api.create(f.admin_token, "Account", f.obj({{"Name", "Secret " + std::to_string(i)}}));
+    auto first = f.api.call("GET", "/services/data/v1/query?q=" + url::percent_encode("SELECT Name FROM Account"), {},
+                            f.admin_token, {{"Sforce-Query-Options", "batchSize=200"}});
+    REQUIRE_EQ(first.status, 200);
+    const std::string next = first.json.get_string("nextRecordsUrl");
+    REQUIRE(!next.empty());
+
+    // Another org, and another user in the same org, get "invalid locator".
+    const std::string outsider = testing::address("admin", "outside");
+    f.api.signup("Outside", outsider, "Outside2026x");
+    const std::string outside_token = f.api.login(outsider, "Outside2026x");
+    const std::string colleague = testing::address("colleague");
+    f.api.create_user(f.admin_token, colleague, "Colleague", "Standard User", "Colleague2026x");
+    const std::string colleague_token = f.api.login(colleague, "Colleague2026x");
+    for (const std::string& t : {outside_token, colleague_token}) {
+        auto r = f.api.get(next, t);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("Secret") == std::string::npos);
+    }
+    // The owner still can, and the probing didn't consume the cursor.
+    auto second = f.api.get(next, f.admin_token);
+    REQUIRE_EQ(second.status, 200);
+    CHECK_EQ(second.json.at("records").size(), size_t{10});
+
+    // Locators aren't sequential: two queries get unrelated ids.
+    auto a = f.api.call("GET", "/services/data/v1/query?q=" + url::percent_encode("SELECT Name FROM Account"), {},
+                        f.admin_token, {{"Sforce-Query-Options", "batchSize=200"}});
+    auto b = f.api.call("GET", "/services/data/v1/query?q=" + url::percent_encode("SELECT Name FROM Account"), {},
+                        f.admin_token, {{"Sforce-Query-Options", "batchSize=200"}});
+    const std::string la = a.json.get_string("nextRecordsUrl");
+    const std::string lb = b.json.get_string("nextRecordsUrl");
+    REQUIRE(la.size() > 40 && lb.size() == la.size());
+    size_t same_prefix = 0;
+    while (same_prefix < la.size() && la[same_prefix] == lb[same_prefix]) ++same_prefix;
+    CHECK(same_prefix < std::string("/services/data/v1/query/01g").size() + 8);
 }
 
 TEST(query_exec, deleted_rows_and_query_all) {

@@ -27,13 +27,30 @@ private:
 struct Node;
 using NodePtr = std::unique_ptr<Node>;
 
+/// Limit on nesting: parentheses, function calls and unary/^ operators while
+/// parsing, and the height of the resulting tree. Parsing, evaluating and
+/// destroying a formula recurse once per level, so something like
+/// "((((...))))" thousands deep would otherwise overflow the stack. Flat
+/// operator chains ("a & b & c & ...") are a single level of any length.
+constexpr size_t kMaxDepth = 100;
+
 struct Node {
     enum class Kind { Literal, Field, Unary, Binary, Call };
+    struct Operator {
+        std::string name;  // "+", "&&", "=", ...
+        size_t pos = 0;
+    };
+
     Kind kind = Kind::Literal;
     size_t pos = 0;
     FieldValue literal;          // Literal
-    std::string name;            // Field path, operator or function name
+    std::string name;            // Field path, unary operator or function name
     std::vector<NodePtr> args;   // operands / arguments
+    // Binary: a left-associative chain "args[0] ops[0] args[1] ops[1] ...",
+    // evaluated left to right exactly like ((args[0] ops[0] args[1]) ops[1]
+    // ...). Keeping the chain flat means its length costs no recursion.
+    std::vector<Operator> ops;
+    size_t height = 1;           // levels in this subtree, including this node
 };
 
 /// What a formula can see while it runs.

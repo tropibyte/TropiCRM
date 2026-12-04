@@ -12,6 +12,7 @@
 #include "util/id.hpp"
 #include "util/log.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 namespace {
@@ -27,13 +28,18 @@ void copy_if_set(const Record& from, const char* from_field, json::Value* to, co
     }
 }
 
-/// Looks for an existing account with the lead's company name. Runs in
-/// system mode so that a rep converting a lead attaches it to the
-/// company's account even if someone else owns it.
+/// Looks for an existing account with the lead's company name among the
+/// accounts the converting user can see. (It used to search in system mode,
+/// which attached the new contact to an account the user couldn't read and
+/// returned that account's id; linking to a record now needs read access,
+/// as does passing an accountId explicitly.)
 std::string find_matching_account(const Org& org, const Principal& who, const std::string& company) {
-    const Principal system = Principal::system_for(who.org, who.user_id);
-    const query::Query q = query::parse("SELECT Id FROM Account WHERE Name = '" + company + "' LIMIT 1");
-    query::Executor ex(org, system);
+    // The company is data, so it's quoted as a literal: pasted into the
+    // query, an apostrophe ("O'Brien") broke conversion, and a crafted name
+    // ("x' OR Name != '") matched any account at all.
+    const query::Query q =
+        query::parse("SELECT Id FROM Account WHERE Name = " + query::quote_literal(company) + " LIMIT 1");
+    query::Executor ex(org, who);
     const std::vector<std::string> found = ex.matching_ids(q, false);
     return found.empty() ? std::string() : found[0];
 }
@@ -42,7 +48,8 @@ std::string find_matching_account(const Org& org, const Principal& who, const st
 
 LeadConvertResult convert_lead(RecordService& records, const Principal& who, const LeadConvertRequest& request) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // Account, contact, opportunity and the converted lead: all or nothing.
+    AtomicScope scope(org, records.real_hooks());
 
     std::string lead_id;
     if (!ids::normalize(request.lead_id, &lead_id)) throw errors::bad_request("MALFORMED_ID", "Malformed lead id");
@@ -56,7 +63,9 @@ LeadConvertResult convert_lead(RecordService& records, const Principal& who, con
         throw errors::bad_request("CANNOT_UPDATE_CONVERTED_LEAD", "This lead was already converted");
     }
 
-    const std::string owner = request.owner_id.empty() ? lead.owner_id() : request.owner_id;
+    // A lead still in a queue goes to whoever converts it.
+    std::string owner = request.owner_id.empty() ? lead.owner_id() : request.owner_id;
+    if (is_queue_id(owner)) owner = who.user_id;
     SaveOptions opts;
     opts.allow_duplicates = true;
     LeadConvertResult result;
@@ -157,6 +166,7 @@ LeadConvertResult convert_lead(RecordService& records, const Principal& who, con
     ++converted.version;
     org.db.put(converted);
     if (records.hooks()) records.hooks()->saved(org, *lead_obj, &lead, converted);
+    scope.commit();
     log::info("leads", org.id(), ": converted ", lead_id, " -> account ", result.account_id);
     return result;
 }

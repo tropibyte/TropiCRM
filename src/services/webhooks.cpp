@@ -4,9 +4,11 @@
 #include "services/webhooks.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 
 #include "http/client.hpp"
+#include "http/socket.hpp"
 #include "model/errors.hpp"
 #include "util/crypto.hpp"
 #include "util/log.hpp"
@@ -18,6 +20,10 @@ namespace tcrm::services {
 namespace {
 
 constexpr size_t kLogLimit = 500;
+// Pending deliveries (including retries waiting for their time). A receiver
+// that's down would otherwise let the queue grow without limit.
+constexpr size_t kMaxQueuedPerOrg = 1000;
+constexpr size_t kMaxQueued = 10000;
 constexpr size_t kExcerptLimit = 2000;
 
 }  // namespace
@@ -67,18 +73,36 @@ void store_webhooks(engine::Org& org, const std::vector<Webhook>& hooks) {
     org.db.put_meta("webhooks", arr);
 }
 
-void validate_webhook(const Webhook& w) {
+void validate_webhook(const Webhook& w, bool allow_private_networks) {
     if (str::trim(w.name).empty()) throw errors::invalid_field("name", "Webhook name is required");
     url::Url u;
     if (!url::parse_url(w.url, &u)) throw errors::invalid_field("url", "Webhook URL must be an absolute http(s) URL");
     if (u.scheme != "http") {
         throw errors::invalid_field("url", "Only http:// endpoints are supported; route https through the egress relay");
     }
+    for (unsigned char c : w.url) {
+        if (c <= 0x20 || c == 0x7F) throw errors::invalid_field("url", "Webhook URL contains invalid characters");
+    }
+    if (!allow_private_networks) {
+        // Literal addresses and localhost are refused up front; hostnames
+        // that resolve to internal addresses are refused at delivery.
+        const std::optional<bool> is_public = net::ip_literal_is_public(u.host);
+        if (u.host == "localhost" || str::iends_with(u.host, ".localhost") || (is_public && !*is_public)) {
+            throw errors::invalid_field("url", "Webhook URLs can't point at private, loopback or link-local addresses");
+        }
+    }
     for (const auto& [k, v] : w.headers) {
         if (k.empty() || str::iequals(k, "Content-Length") || str::iequals(k, "Host")) {
             throw errors::invalid_field("headers", "Header " + k + " can't be set");
         }
-        (void)v;
+        for (char c : k) {
+            const bool token = std::isalnum(static_cast<unsigned char>(c)) ||
+                               std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+            if (!token) throw errors::invalid_field("headers", "Invalid header name " + k);
+        }
+        if (v.find_first_of(std::string("\r\n\0", 3)) != std::string::npos) {
+            throw errors::invalid_field("headers", "Header " + k + " contains a line break");
+        }
     }
 }
 
@@ -95,8 +119,11 @@ json::Value DeliveryRecord::to_json() const {
     return v;
 }
 
-WebhookService::WebhookService(size_t workers, int timeout_ms, int max_attempts)
-    : worker_count_(workers == 0 ? 1 : workers), timeout_ms_(timeout_ms), max_attempts_(max_attempts) {}
+WebhookService::WebhookService(size_t workers, int timeout_ms, int max_attempts, bool allow_private_networks)
+    : worker_count_(workers == 0 ? 1 : workers),
+      timeout_ms_(timeout_ms),
+      max_attempts_(max_attempts),
+      allow_private_networks_(allow_private_networks) {}
 
 WebhookService::~WebhookService() {
     stop();
@@ -147,6 +174,20 @@ void WebhookService::enqueue(const std::string& org_id, const Webhook& hook, con
     d.body = envelope.dump();
     {
         std::lock_guard<std::mutex> lock(mu_);
+        const size_t for_org = static_cast<size_t>(
+            std::count_if(queue_.begin(), queue_.end(), [&](const Delivery& q) { return q.org_id == org_id; }));
+        if (for_org >= kMaxQueuedPerOrg || queue_.size() >= kMaxQueued) {
+            DeliveryRecord rec;
+            rec.org_id = org_id;
+            rec.webhook_id = hook.id;
+            rec.url = hook.url;
+            rec.at = timeutil::now_ms();
+            rec.error = "dropped: too many deliveries waiting";
+            log_.push_back(rec);
+            while (log_.size() > kLogLimit) log_.pop_front();
+            log::warn("webhooks", org_id, ": delivery queue full, dropping an event for ", hook.url);
+            return;
+        }
         queue_.push_back(std::move(d));
     }
     cv_.notify_one();
@@ -184,6 +225,7 @@ bool WebhookService::deliver(Delivery& d, DeliveryRecord* rec) {
     for (const auto& [k, v] : d.hook.headers) headers.set(k, v);
     http::ClientOptions opts;
     opts.timeout_ms = timeout_ms_;
+    opts.public_addresses_only = !allow_private_networks_;
     http::ClientResponse resp;
     std::string err;
     const int64_t started = timeutil::now_ms();
@@ -200,17 +242,30 @@ bool WebhookService::deliver(Delivery& d, DeliveryRecord* rec) {
 
 void WebhookService::run() {
     std::unique_lock<std::mutex> lock(mu_);
-    while (true) {
-        cv_.wait_for(lock, std::chrono::milliseconds(500), [this] { return stopping_ || !queue_.empty(); });
-        if (stopping_) return;
+    while (!stopping_) {
         const int64_t now = timeutil::now_ms();
         auto it = std::find_if(queue_.begin(), queue_.end(), [now](const Delivery& d) { return d.not_before <= now; });
-        if (it == queue_.end()) continue;
+        if (it == queue_.end()) {
+            // Nothing is due: sleep until the earliest retry, new work or
+            // stop(). (Waiting on "queue not empty" returned at once while a
+            // retry was pending, so this thread spun holding mu_ and blocked
+            // every enqueue -- and with it the record saves that queue
+            // webhooks -- until the retries ran out.)
+            int64_t wait_ms = 500;
+            for (const Delivery& d : queue_) wait_ms = std::min(wait_ms, d.not_before - now);
+            cv_.wait_for(lock, std::chrono::milliseconds(std::max<int64_t>(wait_ms, 1)));
+            continue;
+        }
         Delivery d = std::move(*it);
         queue_.erase(it);
 
+        // The network round trip can take up to timeout_ms; don't hold mu_
+        // through it. deliver() only reads settings fixed at construction.
+        lock.unlock();
         DeliveryRecord rec;
         const bool done = deliver(d, &rec);
+        lock.lock();
+
         log_.push_back(rec);
         while (log_.size() > kLogLimit) log_.pop_front();
         if (done) continue;

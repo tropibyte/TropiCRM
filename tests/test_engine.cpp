@@ -258,6 +258,134 @@ TEST(records, upsert_by_external_id) {
     CHECK_EQ(f.api.patch("/services/data/v1/sobjects/Account/Name/x", f.obj({{"Phone", "1"}}), f.admin_token).status, 400);
 }
 
+TEST(records, upsert_update_gets_every_update_check) {
+    Fixture f;
+    for (const char* field : {R"({"name":"Ext__c","type":"string","length":40,"externalId":true})",
+                              R"({"name":"Secret__c","type":"string","length":40})",
+                              R"({"name":"Hidden__c","type":"string","length":40,"externalId":true})"}) {
+        REQUIRE_EQ(f.api.post("/services/data/v1/tooling/objects/Lead/fields", json::parse(field), f.admin_token).status,
+                   201);
+    }
+    auto profile = f.api.post("/services/data/v1/tooling/profiles",
+                              f.obj({{"name", "Restricted"}, {"cloneFrom", "Standard User"}}), f.admin_token);
+    REQUIRE_EQ(profile.status, 201);
+    REQUIRE_EQ(f.api.patch("/services/data/v1/tooling/profiles/" + profile.json.get_string("id"),
+                           json::parse(R"({"fieldPermissions": {"Lead.Secret__c": {"read": true, "edit": false},
+                                                                "Lead.Hidden__c": {"read": false}}})"),
+                           f.admin_token)
+                   .status,
+               200);
+    const std::string owner_name = testing::address("owner");
+    const std::string other_name = testing::address("other");
+    f.api.create_user(f.admin_token, owner_name, "Owner", "Restricted", "Owner2026xx");
+    const std::string other_id = f.api.create_user(f.admin_token, other_name, "Other", "Restricted", "Other2026xx");
+    const std::string owner = f.api.login(owner_name, "Owner2026xx");
+    const std::string other = f.api.login(other_name, "Other2026xx");
+    const std::string url = "/services/data/v1/sobjects/Lead/Ext__c/L-1";
+
+    auto created = f.api.patch(url, f.obj({{"LastName", "Lee"}, {"Company", "Co"}}), owner);
+    REQUIRE_EQ(created.status, 201);
+    const std::string id = created.json.get_string("id");
+
+    // Field-level security: Secret__c is read-only for this profile, on the
+    // create path and (the bug) the update path alike.
+    auto fls_create = f.api.patch("/services/data/v1/sobjects/Lead/Ext__c/L-2",
+                                  f.obj({{"LastName", "New"}, {"Company", "Co"}, {"Secret__c", "x"}}), owner);
+    CHECK_EQ(error_code(fls_create), std::string("INVALID_FIELD_FOR_INSERT_UPDATE"));
+    auto fls_update = f.api.patch(url, f.obj({{"Secret__c", "x"}}), owner);
+    CHECK_EQ(fls_update.status, 400);
+    CHECK_EQ(error_code(fls_update), std::string("INVALID_FIELD_FOR_INSERT_UPDATE"));
+    CHECK(get_record(f, "Lead", id).get_string("Secret__c").empty());
+
+    // If-Match is honoured.
+    auto stale = f.api.call("PATCH", url, R"({"Company":"Stale"})", owner, {{"If-Match", "\"v999\""}});
+    CHECK_EQ(stale.status, 412);
+
+    // Leads are public read/write, so another user may edit but not take
+    // ownership.
+    CHECK_EQ(f.api.patch(url, f.obj({{"Company", "Edited"}}), other).status, 200);
+    auto grab = f.api.patch(url, f.obj({{"OwnerId", other_id}}), other);
+    CHECK_EQ(grab.status, 403);
+    CHECK(get_record(f, "Lead", id).get_string("OwnerId") != other_id);
+
+    // An external id the caller can't read can't be used to find records.
+    const std::string hidden_id = f.api.create(
+        f.admin_token, "Lead", f.obj({{"LastName", "Hid"}, {"Company", "Co"}, {"Hidden__c", "H-1"}}));
+    auto probe = f.api.patch("/services/data/v1/sobjects/Lead/Hidden__c/H-1", f.obj({{"Company", "Probe"}}), owner);
+    CHECK_EQ(probe.status, 404);
+    CHECK_EQ(get_record(f, "Lead", hidden_id).get_string("Company"), std::string("Co"));
+
+    // Records locked by a pending approval can't be changed through upsert.
+    json::Value process = json::parse(R"J({"name":"Lead review","object":"Lead","entryCriteria":"true",
+        "steps":[{"name":"Self","approver":"manager"}],"approvedField":"Company","approvedValue":"\"Approved\""})J");
+    REQUIRE_EQ(f.api.post("/services/data/v1/tooling/approvalProcesses", process, f.admin_token).status, 201);
+    REQUIRE_EQ(f.api.post("/services/data/v1/process/approvals", f.obj({{"recordId", id}}), owner).status, 201);
+    auto locked = f.api.patch(url, f.obj({{"Company", "Sneaky"}}), owner);
+    CHECK_EQ(error_code(locked), std::string("ENTITY_IS_LOCKED"));
+    CHECK_EQ(get_record(f, "Lead", id).get_string("Company"), std::string("Edited"));
+
+    // Ordinary upserts still work.
+    CHECK_EQ(f.api.patch("/services/data/v1/sobjects/Lead/Ext__c/L-3", f.obj({{"LastName", "Ok"}, {"Company", "Co"}}),
+                         owner)
+                 .status,
+             201);
+    CHECK_EQ(f.api.patch("/services/data/v1/sobjects/Lead/Ext__c/L-3", f.obj({{"Company", "Co2"}}), owner).status, 200);
+}
+
+TEST(records, hidden_fields_stay_hidden) {
+    Fixture f;
+    REQUIRE_EQ(f.api.post("/services/data/v1/tooling/objects/Account/fields",
+                          json::parse(R"({"name":"Secret__c","type":"string","length":40,"historyTracked":true})"),
+                          f.admin_token)
+                   .status,
+               201);
+    auto profile = f.api.post("/services/data/v1/tooling/profiles",
+                              f.obj({{"name", "NoSecrets"}, {"cloneFrom", "Standard User"}}), f.admin_token);
+    REQUIRE_EQ(profile.status, 201);
+    REQUIRE_EQ(f.api.patch("/services/data/v1/tooling/profiles/" + profile.json.get_string("id"),
+                           json::parse(R"({"fieldPermissions": {"Account.Secret__c": {"read": false}}})"), f.admin_token)
+                   .status,
+               200);
+    const std::string user = testing::address("nosecrets");
+    const std::string uid = f.api.create_user(f.admin_token, user, "Nosecrets", "NoSecrets", "NoSecrets2026");
+    const std::string token = f.api.login(user, "NoSecrets2026");
+    // An account the user owns, with a secret only the admin can see.
+    const std::string id = f.api.create(f.admin_token, "Account",
+                                        f.obj({{"Name", "Mine"}, {"OwnerId", uid}, {"Secret__c", "alpha-1"}}));
+    REQUIRE_EQ(f.api.patch("/services/data/v1/sobjects/Account/" + id, f.obj({{"Secret__c", "bravo-2"}}), f.admin_token)
+                   .status,
+               204);
+    REQUIRE_EQ(f.api.patch("/services/data/v1/sobjects/Account/" + id, f.obj({{"Name", "Mine too"}}), f.admin_token)
+                   .status,
+               204);
+
+    // Field history: the user sees the Name change but not the secret's.
+    auto history = f.api.get("/services/data/v1/sobjects/Account/" + id + "/history", token);
+    REQUIRE_EQ(history.status, 200);
+    CHECK(history.body.find("alpha-1") == std::string::npos);
+    CHECK(history.body.find("bravo-2") == std::string::npos);
+    CHECK(history.body.find("Mine too") != std::string::npos);
+    CHECK(f.api.get("/services/data/v1/sobjects/Account/" + id + "/history", f.admin_token).body.find("bravo-2") !=
+          std::string::npos);
+
+    // Queries: filtering or sorting on the field would reveal it.
+    for (const std::string& q :
+         {std::string("SELECT Id FROM Account WHERE Secret__c = 'bravo-2'"),
+          std::string("SELECT Id FROM Account WHERE Secret__c LIKE 'b%'"),
+          std::string("SELECT Id FROM Account WHERE NOT (Secret__c != null)"),
+          std::string("SELECT Id FROM Account ORDER BY Secret__c"),
+          std::string("SELECT Id FROM Contact WHERE Account.Secret__c LIKE 'b%'"),
+          std::string("SELECT Name, COUNT(Id) FROM Account GROUP BY Name HAVING MAX(Secret__c) > 'a'")}) {
+        auto r = f.api.query(q, token);
+        if (r.status != 400) testing::record_failure(__FILE__, __LINE__, "allowed: " + q + " -> " + r.body);
+        CHECK(r.body.find("bravo-2") == std::string::npos);
+    }
+    CHECK_EQ(f.api.query("SELECT Id FROM Account WHERE Secret__c LIKE 'b%'", f.admin_token).json.get_int("totalSize"),
+             int64_t{1});
+    CHECK_EQ(f.api.query("SELECT Id FROM Account WHERE Name LIKE 'Mine%' ORDER BY Name", token).json.get_int("totalSize"),
+             int64_t{1});
+}
+
 TEST(records, optimistic_concurrency) {
     Fixture f;
     const std::string id = f.api.create(f.admin_token, "Account", f.obj({{"Name", "Versioned"}}));

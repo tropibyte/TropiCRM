@@ -11,6 +11,7 @@
 #include "engine/access.hpp"
 #include "engine/org.hpp"
 #include "formula/formula.hpp"
+#include "util/lru_cache.hpp"
 
 namespace tcrm::engine {
 
@@ -44,9 +45,12 @@ public:
     /// Throws formula::FormulaError for invalid source.
     std::shared_ptr<const formula::Formula> get(const std::string& source);
 
+    size_t size() const { return cache_.size(); }
+
 private:
-    std::mutex mu_;
-    std::map<std::string, std::shared_ptr<const formula::Formula>> cache_;
+    // Bounded: formula text comes from org configuration and requests, so an
+    // unbounded map grew with every distinct formula ever compiled.
+    LruCache<std::string, std::shared_ptr<const formula::Formula>> cache_{1000};
 };
 
 /// Evaluates `source` for a record. FormulaErrors become ApiErrors with the

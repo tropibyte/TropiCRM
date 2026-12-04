@@ -11,13 +11,15 @@
 #include "model/errors.hpp"
 #include "util/id.hpp"
 #include "util/log.hpp"
+#include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 
 MergeResult merge_records(RecordService& records, const Principal& who, const MergeRequest& request) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, records.real_hooks());  // all of the merge, or none of it
     const meta::ObjectDef* obj = org.schema.object(request.object);
     if (obj == nullptr || (obj->name != "Account" && obj->name != "Contact" && obj->name != "Lead")) {
         throw errors::invalid_field("object", "Merge supports Account, Contact and Lead");
@@ -41,7 +43,12 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         if (!ids::normalize(raw, &id)) throw errors::bad_request("MALFORMED_ID", "Malformed duplicate id " + raw);
         if (id == master_id) throw errors::invalid_field("duplicateIds", "The master can't be merged into itself");
         const Record* dup = table.get(id);
-        if (dup == nullptr || dup->is_deleted()) throw errors::not_found("No such duplicate " + raw);
+        // Merging deletes the duplicate and moves its related records, so the
+        // caller needs delete access to it -- not just its id.
+        if (dup == nullptr || dup->is_deleted() || !access.can_read(*obj, *dup)) {
+            throw errors::not_found("No such duplicate " + raw);
+        }
+        if (!access.can_delete(*obj, *dup)) throw errors::forbidden("You can't delete duplicate " + raw);
         dups.push_back(id);
     }
 
@@ -62,11 +69,18 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         std::vector<const meta::FieldDef*> links;
         for (const meta::FieldDef& f : child_obj->fields) {
             if (!meta::is_reference_type(f.type) || f.system || f.name == "OwnerId") continue;
-            if (f.reference_to == "*" || f.reference_to.find(obj->name) != std::string::npos) links.push_back(&f);
+            // The field may point at this object: "*", or the name in its
+            // comma-separated list. (A substring test also took fields
+            // pointing at, say, "AccountPlan__c" for "Account".)
+            bool points_here = f.reference_to == "*";
+            for (const std::string& target : str::split_trimmed(f.reference_to, ',')) {
+                points_here = points_here || str::iequals(target, obj->name);
+            }
+            if (points_here) links.push_back(&f);
         }
         if (links.empty()) continue;
         storage::Table& ct = org.db.table(child_obj->name);
-        std::vector<Record> changed;
+        std::vector<std::pair<Record, Record>> changed;  // before, after
         for (const auto& [cid, child] : ct.rows()) {
             bool touched = false;
             Record copy = child;
@@ -80,18 +94,22 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
             if (touched) {
                 copy.set(sysfield::kSystemModstamp, FieldValue::datetime(now));
                 ++copy.version;
-                changed.push_back(std::move(copy));
+                changed.emplace_back(child, std::move(copy));
             }
         }
-        for (Record& c : changed) {
-            org.db.put(c);
+        for (const auto& [before, after] : changed) {
+            org.db.put(after);
+            if (records.hooks()) records.hooks()->saved(org, *child_obj, &before, after);
+            // The master's roll-ups now count the moved children.
+            records.refresh_rollups(org, who, *child_obj, &before, after);
             ++result.reparented;
         }
     }
 
     // 3. Duplicates go to the recycle bin.
     for (const std::string& id : dups) {
-        Record dup = *table.get(id);
+        const Record was = *table.get(id);
+        Record dup = was;
         dup.set(sysfield::kIsDeleted, FieldValue::boolean(true));
         dup.set(sysfield::kLastModifiedDate, FieldValue::datetime(now));
         dup.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
@@ -99,8 +117,10 @@ MergeResult merge_records(RecordService& records, const Principal& who, const Me
         ++dup.version;
         org.db.put(dup);
         if (records.hooks()) records.hooks()->deleted(org, *obj, dup);
+        records.refresh_rollups(org, who, *obj, &was, dup);
         result.merged_ids.push_back(id);
     }
+    scope.commit();
     log::info("merge", org.id(), ": merged ", dups.size(), " ", obj->name, " records into ", master_id);
     return result;
 }
@@ -109,7 +129,9 @@ TransferResult transfer_ownership(RecordService& records, const Principal& who, 
                                   const std::string& from_user, const std::string& to_user) {
     if (!who.profile.modify_all_data) throw errors::forbidden("Transferring records requires Modify All Data");
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // Records that fail to transfer are reported and skipped (each update is
+    // undone by itself); the rest commit together.
+    AtomicScope scope(org, records.real_hooks());
     const meta::ObjectDef* obj = org.schema.object(object);
     if (obj == nullptr || obj->field("OwnerId") == nullptr) throw errors::invalid_field("object", "Unsupported object");
     const auth::User* to = org.users.find(to_user);
@@ -132,6 +154,7 @@ TransferResult transfer_ownership(RecordService& records, const Principal& who, 
             result.failed_ids.push_back(id);
         }
     }
+    scope.commit();
     return result;
 }
 

@@ -49,6 +49,13 @@ struct User {
 
     std::vector<ApiKey> api_keys;
 
+    // Multi-factor authentication (TOTP).
+    bool mfa_enabled = false;
+    std::string mfa_secret;          // base32; set once enrollment is verified
+    std::string mfa_pending_secret;  // base32; enrollment started, not verified
+    int64_t mfa_last_step = -1;      // last TOTP step accepted (no replays)
+    std::vector<std::string> mfa_recovery_hashes;  // SHA-256 hex of unused recovery codes
+
     int64_t created_at = 0;
 
     std::string full_name() const;

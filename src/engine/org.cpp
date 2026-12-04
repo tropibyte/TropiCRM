@@ -9,6 +9,7 @@
 #include "model/errors.hpp"
 #include "util/log.hpp"
 #include "util/strutil.hpp"
+#include "engine/transaction.hpp"
 
 namespace fs = std::filesystem;
 
@@ -84,7 +85,45 @@ json::Value AutomationConfig::workflow_rule_to_json(const WorkflowRule& r) {
         actions.push_back(std::move(ja));
     }
     v.set("actions", std::move(actions));
+    if (!r.time_triggers.empty()) {
+        json::Value triggers = json::Value::array();
+        for (const TimeTrigger& t : r.time_triggers) {
+            json::Value jt = json::Value::object();
+            jt.set("offsetDays", t.offset_days);
+            jt.set("offsetHours", t.offset_hours);
+            if (!t.date_field.empty()) jt.set("dateField", t.date_field);
+            WorkflowRule holder;
+            holder.actions = t.actions;
+            jt.set("actions", workflow_rule_to_json(holder).at("actions"));
+            triggers.push_back(std::move(jt));
+        }
+        v.set("timeTriggers", std::move(triggers));
+    }
     return v;
+}
+
+json::Value QueuedWorkflowAction::to_json() const {
+    json::Value v = json::Value::object();
+    v.set("id", id);
+    v.set("ruleId", rule_id);
+    v.set("trigger", trigger);
+    v.set("object", object);
+    v.set("recordId", record_id);
+    v.set("dueAt", due_at);
+    v.set("queuedAt", queued_at);
+    return v;
+}
+
+QueuedWorkflowAction QueuedWorkflowAction::from_json(const json::Value& v) {
+    QueuedWorkflowAction q;
+    q.id = v.get_string("id");
+    q.rule_id = v.get_string("ruleId");
+    q.trigger = static_cast<size_t>(std::max<int64_t>(0, v.get_int("trigger")));
+    q.object = v.get_string("object");
+    q.record_id = v.get_string("recordId");
+    q.due_at = v.get_int("dueAt");
+    q.queued_at = v.get_int("queuedAt");
+    return q;
 }
 
 WorkflowRule AutomationConfig::workflow_rule_from_json(const json::Value& v) {
@@ -108,6 +147,16 @@ WorkflowRule AutomationConfig::workflow_rule_from_json(const json::Value& v) {
             a.webhook_id = ja.get_string("webhookId");
             a.recipient = ja.get_string("recipient", "owner");
             r.actions.push_back(std::move(a));
+        }
+    }
+    if (const json::Value* triggers = v.find("timeTriggers"); triggers && triggers->is_array()) {
+        for (const json::Value& jt : triggers->as_array()) {
+            TimeTrigger t;
+            t.offset_days = static_cast<int>(jt.get_int("offsetDays"));
+            t.offset_hours = static_cast<int>(jt.get_int("offsetHours"));
+            t.date_field = jt.get_string("dateField");
+            t.actions = workflow_rule_from_json(jt).actions;
+            r.time_triggers.push_back(std::move(t));
         }
     }
     return r;
@@ -175,6 +224,7 @@ AutomationConfig AutomationConfig::from_json(const json::Value& v) {
 
 json::Value OrgSettings::to_json() const {
     json::Value v = json::Value::object();
+    v.set("requireMfa", require_mfa);
     v.set("timezone", timezone);
     v.set("currency", currency);
     v.set("locale", locale);
@@ -187,6 +237,9 @@ json::Value OrgSettings::to_json() const {
     v.set("recycleBinDays", recycle_bin_days);
     v.set("duplicateRules", duplicate_rules);
     v.set("webForms", web_forms);
+    json::Value hosts = json::Value::array();
+    for (const std::string& h : web_form_return_hosts) hosts.push_back(h);
+    v.set("webFormReturnHosts", std::move(hosts));
     json::Value bh = json::Value::object();
     bh.set("startMinute", hours.start_minute);
     bh.set("endMinute", hours.end_minute);
@@ -200,6 +253,7 @@ json::Value OrgSettings::to_json() const {
 
 OrgSettings OrgSettings::from_json(const json::Value& v) {
     OrgSettings s;
+    s.require_mfa = v.get_bool("requireMfa", false);
     s.timezone = v.get_string("timezone", s.timezone);
     s.currency = v.get_string("currency", s.currency);
     s.locale = v.get_string("locale", s.locale);
@@ -214,6 +268,12 @@ OrgSettings OrgSettings::from_json(const json::Value& v) {
     s.recycle_bin_days = static_cast<int>(v.get_int("recycleBinDays", s.recycle_bin_days));
     s.duplicate_rules = v.get_bool("duplicateRules", s.duplicate_rules);
     s.web_forms = v.get_bool("webForms", s.web_forms);
+    if (const json::Value* hosts = v.find("webFormReturnHosts"); hosts && hosts->is_array()) {
+        s.web_form_return_hosts.clear();
+        for (const json::Value& h : hosts->as_array()) {
+            if (h.is_string() && !h.as_string().empty()) s.web_form_return_hosts.push_back(str::to_lower(h.as_string()));
+        }
+    }
     if (const json::Value* bh = v.find("businessHours"); bh && bh->is_object()) {
         s.hours.start_minute = static_cast<int>(bh->get_int("startMinute", s.hours.start_minute));
         s.hours.end_minute = static_cast<int>(bh->get_int("endMinute", s.hours.end_minute));
@@ -226,6 +286,29 @@ OrgSettings OrgSettings::from_json(const json::Value& v) {
         }
     }
     return s;
+}
+
+// ---- ApiUsage -------------------------------------------------------------
+
+bool ApiUsage::try_count(int64_t day, int64_t limit, uint32_t* used) {
+    const uint64_t d = static_cast<uint32_t>(day);
+    uint64_t cur = state_.load();
+    while (true) {
+        const uint32_t calls = (cur >> 32) == d ? static_cast<uint32_t>(cur) : 0;
+        if (limit <= 0 || calls >= static_cast<uint64_t>(limit) || calls == UINT32_MAX) {
+            if (used) *used = calls;
+            return false;
+        }
+        if (state_.compare_exchange_weak(cur, (d << 32) | (calls + 1))) {
+            if (used) *used = calls + 1;
+            return true;
+        }
+    }
+}
+
+uint32_t ApiUsage::calls_on(int64_t day) const {
+    const uint64_t cur = state_.load();
+    return (cur >> 32) == static_cast<uint32_t>(day) ? static_cast<uint32_t>(cur) : 0;
 }
 
 // ---- Org ------------------------------------------------------------------
@@ -262,23 +345,13 @@ bool Org::open(std::string* error, bool* is_new) {
     *is_new = header == nullptr;
     schema = meta::Schema::standard();
     if (header == nullptr) return true;
+    load_config();
+    return true;
+}
 
-    name_ = header->get_string("name", name_);
-    created_at_ = header->get_int("createdAt", created_at_);
-    active_ = header->get_bool("active", true);
-    if (const json::Value* v = db.meta("schema")) schema.load_custom_json(*v);
-    if (const json::Value* v = db.meta("users")) users.load_json(*v);
-    if (const json::Value* v = db.meta("profiles")) profiles.load_json(*v);
-    if (const json::Value* v = db.meta("roles")) roles.load_json(*v);
-    sharing = security::SharingModel::standard();
-    if (const json::Value* v = db.meta("sharing")) sharing = security::SharingModel::from_json(*v);
-    if (const json::Value* v = db.meta("settings")) settings = OrgSettings::from_json(*v);
-    if (const json::Value* v = db.meta("automation")) automation = AutomationConfig::from_json(*v);
-    if (const json::Value* v = db.meta("counters"); v && v->is_object()) {
-        for (const auto& [k, n] : v->as_object()) {
-            if (n.is_number()) autonumbers[k] = n.as_int();
-        }
-    }
+void Org::load_config() {
+    reload_config(
+        {"org", "schema", "users", "profiles", "roles", "sharing", "settings", "automation", "counters", "queues"});
 
     // Make sure new ids sort after everything already stored.
     for (const std::string& t : db.table_names()) {
@@ -286,15 +359,68 @@ bool Org::open(std::string* error, bool* is_new) {
     }
     for (const auto& u : users.all()) ids.observe(u.id);
     for (const auto& r : roles.all()) ids.observe(r.id);
+}
 
-    // Recreate indexes the schema asks for.
-    for (const meta::ObjectDef* o : schema.objects()) {
-        storage::Table& t = db.table(o->name);
-        for (const meta::FieldDef& f : o->fields) {
-            if (f.indexed || f.unique || f.external_id) t.ensure_index(f.name, f.unique || f.external_id);
+void Org::reload_config(const std::set<std::string>& keys) {
+    // Each part is reset first, so configuration that isn't stored (say,
+    // added by a transaction that was rolled back) doesn't survive.
+    if (keys.count("org") != 0) {
+        if (const json::Value* header = db.meta("org")) {
+            name_ = header->get_string("name", name_);
+            created_at_ = header->get_int("createdAt", created_at_);
+            active_ = header->get_bool("active", true);
         }
     }
-    return true;
+    if (keys.count("schema") != 0) {
+        schema = meta::Schema::standard();
+        if (const json::Value* v = db.meta("schema")) schema.load_custom_json(*v);
+        ++schema_version_;
+        // Recreate indexes the schema asks for.
+        for (const meta::ObjectDef* o : schema.objects()) {
+            storage::Table& t = db.table(o->name);
+            for (const meta::FieldDef& f : o->fields) {
+                if (f.indexed || f.unique || f.external_id) t.ensure_index(f.name, f.unique || f.external_id);
+            }
+        }
+    }
+    if (keys.count("users") != 0) {
+        users = auth::UserStore();
+        if (const json::Value* v = db.meta("users")) users.load_json(*v);
+    }
+    if (keys.count("profiles") != 0) {
+        profiles = security::ProfileStore();
+        if (const json::Value* v = db.meta("profiles")) profiles.load_json(*v);
+    }
+    if (keys.count("roles") != 0) {
+        roles = security::RoleHierarchy();
+        if (const json::Value* v = db.meta("roles")) roles.load_json(*v);
+    }
+    if (keys.count("sharing") != 0) {
+        sharing = security::SharingModel::standard();
+        if (const json::Value* v = db.meta("sharing")) sharing = security::SharingModel::from_json(*v);
+    }
+    if (keys.count("settings") != 0) {
+        settings = OrgSettings();
+        if (const json::Value* v = db.meta("settings")) settings = OrgSettings::from_json(*v);
+    }
+    if (keys.count("automation") != 0) {
+        automation = AutomationConfig();
+        if (const json::Value* v = db.meta("automation")) automation = AutomationConfig::from_json(*v);
+    }
+    if (keys.count("queues") != 0) {
+        queues.clear();
+        if (const json::Value* v = db.meta("queues"); v && v->is_array()) {
+            for (const json::Value& q : v->as_array()) queues.push_back(Queue::from_json(q));
+        }
+    }
+    if (keys.count("counters") != 0) {
+        autonumbers.clear();
+        if (const json::Value* v = db.meta("counters"); v && v->is_object()) {
+            for (const auto& [k, n] : v->as_object()) {
+                if (n.is_number()) autonumbers[k] = n.as_int();
+            }
+        }
+    }
 }
 
 void Org::initialize(const std::string& admin_username, const std::string& admin_first, const std::string& admin_last,
@@ -337,6 +463,60 @@ void Org::initialize(const std::string& admin_username, const std::string& admin
     save_sharing();
     save_settings();
     save_automation();
+    ensure_standard_pricebook();
+}
+
+std::string Org::standard_pricebook_id() const {
+    const storage::Table* t = db.find_table("Pricebook2");
+    if (t == nullptr) return {};
+    for (const auto& [id, r] : t->rows()) {
+        const FieldValue& standard = r.get("IsStandard");
+        if (!r.is_deleted() && standard.kind() == ValueKind::Bool && standard.as_bool()) return id;
+    }
+    return {};
+}
+
+void Org::ensure_standard_pricebook() {
+    if (!standard_pricebook_id().empty() || schema.object("Pricebook2") == nullptr) return;
+    const int64_t now = timeutil::now_ms();
+    Record r;
+    r.object = "Pricebook2";
+    r.id = new_id("01s");
+    r.version = 1;
+    r.set("Id", FieldValue::string(r.id));
+    r.set("Name", FieldValue::string("Standard Price Book"));
+    r.set("IsActive", FieldValue::boolean(true));
+    r.set("IsStandard", FieldValue::boolean(true));
+    r.set("Description", FieldValue::string("Every product's standard list price"));
+    r.set("CreatedDate", FieldValue::datetime(now));
+    r.set("LastModifiedDate", FieldValue::datetime(now));
+    r.set("SystemModstamp", FieldValue::datetime(now));
+    r.set("IsDeleted", FieldValue::boolean(false));
+    db.put(r);
+}
+
+void Org::upgrade_builtin_config() {
+    bool profiles_changed = false;
+    for (const security::Profile& builtin : security::default_profiles()) {
+        security::Profile* p = profiles.find_mut(builtin.id);
+        if (p == nullptr) continue;
+        for (const auto& [object, perms] : builtin.objects) {
+            if (p->objects.count(object) == 0) {
+                p->objects[object] = perms;
+                profiles_changed = true;
+            }
+        }
+    }
+    if (profiles_changed) save_profiles();
+    bool sharing_changed = false;
+    for (const auto& [object, def] : security::SharingModel::standard().defaults) {
+        if (sharing.defaults.count(object) == 0) {
+            sharing.defaults[object] = def;
+            sharing_changed = true;
+        }
+    }
+    if (sharing_changed) save_sharing();
+    ensure_standard_pricebook();
 }
 
 void Org::save_header() {
@@ -345,11 +525,12 @@ void Org::save_header() {
     h.set("name", name_);
     h.set("pod", pod_);
     h.set("createdAt", created_at_);
-    h.set("active", active_);
+    h.set("active", active_.load());
     db.put_meta("org", h);
 }
 
 void Org::save_schema() {
+    ++schema_version_;
     db.put_meta("schema", schema.custom_to_json());
 }
 
@@ -377,6 +558,70 @@ void Org::save_automation() {
     db.put_meta("automation", automation.to_json());
 }
 
+void Org::save_queues() {
+    json::Value arr = json::Value::array();
+    for (const Queue& q : queues) arr.push_back(q.to_json());
+    db.put_meta("queues", arr);
+}
+
+const Queue* Org::find_queue(const std::string& id) const {
+    if (!is_queue_id(id)) return nullptr;
+    std::string id18;
+    if (!ids::normalize(id, &id18)) return nullptr;
+    for (const Queue& q : queues) {
+        if (q.id == id18) return &q;
+    }
+    return nullptr;
+}
+
+std::vector<std::string> Org::owner_recipients(const std::string& owner_id) const {
+    if (const Queue* q = find_queue(owner_id)) {
+        return q->notify_members ? q->member_ids : std::vector<std::string>{};
+    }
+    if (owner_id.empty()) return {};
+    return {owner_id};
+}
+
+bool Queue::has_member(const std::string& user_id) const {
+    return std::find(member_ids.begin(), member_ids.end(), user_id) != member_ids.end();
+}
+
+bool Queue::supports(const std::string& object) const {
+    return std::any_of(objects.begin(), objects.end(), [&](const std::string& o) { return str::iequals(o, object); });
+}
+
+json::Value Queue::to_json() const {
+    json::Value v = json::Value::object();
+    v.set("id", id);
+    v.set("name", name);
+    json::Value objs = json::Value::array();
+    for (const std::string& o : objects) objs.push_back(o);
+    v.set("objects", std::move(objs));
+    json::Value members = json::Value::array();
+    for (const std::string& m : member_ids) members.push_back(m);
+    v.set("memberIds", std::move(members));
+    v.set("notifyMembers", notify_members);
+    return v;
+}
+
+Queue Queue::from_json(const json::Value& v) {
+    Queue q;
+    q.id = v.get_string("id");
+    q.name = v.get_string("name");
+    if (const json::Value* objs = v.find("objects"); objs && objs->is_array()) {
+        for (const json::Value& o : objs->as_array()) {
+            if (o.is_string()) q.objects.push_back(o.as_string());
+        }
+    }
+    if (const json::Value* members = v.find("memberIds"); members && members->is_array()) {
+        for (const json::Value& m : members->as_array()) {
+            if (m.is_string()) q.member_ids.push_back(m.as_string());
+        }
+    }
+    q.notify_members = v.get_bool("notifyMembers", true);
+    return q;
+}
+
 void Org::save_counters() {
     json::Value v = json::Value::object();
     for (const auto& [k, n] : autonumbers) v.set(k, n);
@@ -391,6 +636,11 @@ OrgRegistry::OrgRegistry(std::string root, uint32_t pbkdf2_iterations)
 std::string OrgRegistry::org_dir(const std::string& id) const {
     if (root_.empty()) return {};
     return (fs::path(root_) / "orgs" / id).string();
+}
+
+std::string OrgRegistry::archive_dir(const std::string& id) const {
+    if (archive_root_.empty() || root_.empty()) return {};
+    return (fs::path(archive_root_) / id).string();
 }
 
 bool OrgRegistry::load(std::string* error) {
@@ -410,6 +660,8 @@ bool OrgRegistry::load(std::string* error) {
     for (const std::string& id : ids_found) {
         const std::string pod = id.size() >= 5 ? id.substr(3, 2) : "00";
         auto org = std::make_shared<Org>(id, "", pod, org_dir(id));
+        org->db.set_sync_writes(sync_writes_);
+        org->db.set_archive_dir(archive_dir(id));
         bool is_new = false;
         std::string err;
         if (!org->open(&err, &is_new)) {
@@ -420,6 +672,7 @@ bool OrgRegistry::load(std::string* error) {
             log::warn("registry", "skipping empty org directory ", id);
             continue;
         }
+        org->upgrade_builtin_config();
         std::lock_guard<std::mutex> lock(mu_);
         for (const auth::User& u : org->users.all()) usernames_[str::to_lower(u.username)] = id;
         org_ids_.observe(id);
@@ -438,34 +691,49 @@ std::shared_ptr<Org> OrgRegistry::create(const NewOrg& spec) {
     }
     std::string reason;
     if (!auth::password_meets_policy(spec.admin_password, &reason)) throw errors::invalid_field("adminPassword", reason);
-    if (username_taken(spec.admin_username)) {
-        throw errors::bad_request("DUPLICATE_USERNAME", "Username " + spec.admin_username + " is taken");
-    }
 
+    // Allocate the id and claim the username in one step: checking first and
+    // indexing at the end let two concurrent signups take the same name.
+    const std::string username = str::to_lower(spec.admin_username);
     std::string id;
     std::string pod;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (usernames_.count(username) != 0) {
+            throw errors::conflict("DUPLICATE_USERNAME", "Username " + spec.admin_username + " is taken");
+        }
         pod = ids::encode_base62(next_pod_++, 2);
         id = org_ids_.next("00D");
         id = id.substr(0, 3) + pod + id.substr(5);
         id = id.substr(0, 15) + ids::suffix_for(id.substr(0, 15));
+        usernames_[username] = id;
     }
-    auto org = std::make_shared<Org>(id, name, pod, org_dir(id));
-    bool is_new = false;
-    std::string err;
-    if (!org->open(&err, &is_new)) throw errors::internal("cannot create org storage: " + err);
-    if (!spec.timezone.empty()) {
-        timeutil::TimeZone z;
-        if (!timeutil::TimeZone::lookup(spec.timezone, &z)) throw errors::invalid_field("timezone", "Unknown time zone");
-        org->settings.timezone = z.name();
+    std::shared_ptr<Org> org;
+    try {
+        org = std::make_shared<Org>(id, name, pod, org_dir(id));
+        org->db.set_sync_writes(sync_writes_);
+        org->db.set_archive_dir(archive_dir(id));
+        bool is_new = false;
+        std::string err;
+        if (!org->open(&err, &is_new)) throw errors::internal("cannot create org storage: " + err);
+        if (!spec.timezone.empty()) {
+            timeutil::TimeZone z;
+            if (!timeutil::TimeZone::lookup(spec.timezone, &z)) {
+                throw errors::invalid_field("timezone", "Unknown time zone");
+            }
+            org->settings.timezone = z.name();
+        }
+        if (!spec.currency.empty()) org->settings.currency = str::to_upper(spec.currency);
+        org->initialize(spec.admin_username, spec.admin_first_name, spec.admin_last_name, spec.admin_email,
+                        spec.admin_password, iterations_);
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = usernames_.find(username);
+        if (it != usernames_.end() && it->second == id) usernames_.erase(it);
+        throw;
     }
-    if (!spec.currency.empty()) org->settings.currency = str::to_upper(spec.currency);
-    org->initialize(spec.admin_username, spec.admin_first_name, spec.admin_last_name, spec.admin_email,
-                    spec.admin_password, iterations_);
     std::lock_guard<std::mutex> lock(mu_);
     orgs_[id] = org;
-    usernames_[str::to_lower(spec.admin_username)] = id;
     log::info("registry", "created org ", id, " (", name, ")");
     return org;
 }
@@ -498,6 +766,11 @@ void OrgRegistry::index_user(const std::string& username, const std::string& org
     usernames_[str::to_lower(username)] = org_id;
 }
 
+bool OrgRegistry::reserve_username(const std::string& username, const std::string& org_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return usernames_.emplace(str::to_lower(username), org_id).second;
+}
+
 void OrgRegistry::unindex_user(const std::string& username) {
     std::lock_guard<std::mutex> lock(mu_);
     usernames_.erase(str::to_lower(username));
@@ -510,7 +783,7 @@ bool OrgRegistry::username_taken(const std::string& username) const {
 
 void OrgRegistry::snapshot_if_needed(uint64_t threshold) {
     for (const auto& org : all()) {
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
+        engine::OrgWriteLock lock(*org);
         if (org->db.log_entries() < threshold) continue;
         std::string err;
         if (!org->db.snapshot(&err)) {

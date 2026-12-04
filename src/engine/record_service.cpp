@@ -13,10 +13,12 @@
 #include "engine/records.hpp"
 #include "meta/codec.hpp"
 #include "model/errors.hpp"
+#include "util/crypto.hpp"
 #include "util/id.hpp"
 #include "util/log.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::engine {
 
@@ -76,7 +78,7 @@ FieldValue coerce_formula_result(const FieldDef& f, const FieldValue& v) {
         case FieldType::Number:
         case FieldType::Currency:
         case FieldType::Percent:
-            if (!v.is_numeric()) return FieldValue::null();
+            if (!v.is_numeric() || !std::isfinite(v.as_double())) return FieldValue::null();
             return FieldValue::number(std::round(v.as_double() * std::pow(10.0, f.scale)) / std::pow(10.0, f.scale));
         case FieldType::Checkbox: return v.kind() == ValueKind::Bool ? v : FieldValue::null();
         case FieldType::Date: return v.kind() == ValueKind::Date ? v : FieldValue::null();
@@ -99,6 +101,11 @@ bool reference_allowed(const FieldDef& f, const std::string& object) {
 }
 
 }  // namespace
+
+RecordHooks* RecordService::hooks() const {
+    if (OrgTransaction* txn = OrgTransaction::current()) return txn->hooks();
+    return hooks_;
+}
 
 const ObjectDef& RecordService::require_object(const Org& org, std::string_view name) {
     const ObjectDef* obj = org.schema.object(name);
@@ -125,12 +132,7 @@ void RecordService::apply_fields(const Org& org, const AccessChecker& access, co
             not_writable.push_back(f->name);
             continue;
         }
-        if (mode == Mode::Upsert) {
-            if (!f->is_createable() && f->name != "OwnerId") {
-                not_writable.push_back(f->name);
-                continue;
-            }
-        } else if (!access.field_editable(obj, *f)) {
+        if (!access.field_editable(obj, *f)) {
             not_writable.push_back(f->name);
             continue;
         }
@@ -145,13 +147,23 @@ void RecordService::apply_fields(const Org& org, const AccessChecker& access, co
     }
 }
 
-void RecordService::check_references(const Org& org, const ObjectDef& obj, const Record& r, const Record* before) const {
+void RecordService::check_references(const Org& org, const AccessChecker& access, const ObjectDef& obj,
+                                     const Record& r, const Record* before) const {
     for (const FieldDef& f : obj.fields) {
         if (!meta::is_reference_type(f.type) || (f.system && f.name != "OwnerId")) continue;
         const FieldValue& v = r.get(f.name);
         if (v.kind() != ValueKind::String) continue;
         if (before != nullptr && before->get(f.name) == v) continue;
         const std::string& id = v.as_string();
+        if (f.name == "OwnerId" && is_queue_id(id)) {
+            const Queue* q = org.find_queue(id);
+            if (q == nullptr || !q->supports(obj.name)) {
+                throw errors::bad_request("INVALID_CROSS_REFERENCE_KEY",
+                                          f.label + ": no queue " + id + " that can own " + obj.label + " records",
+                                          {f.name});
+            }
+            continue;
+        }
         if (f.reference_to == "User") {
             const auth::User* u = org.users.find(id);
             if (u == nullptr || !u->active) {
@@ -164,6 +176,14 @@ void RecordService::check_references(const Org& org, const ObjectDef& obj, const
         std::optional<Record> ref = load_record(org, id, &target);
         if (!ref || ref->is_deleted() || target == nullptr || !reference_allowed(f, target->name)) {
             throw errors::bad_request("INVALID_CROSS_REFERENCE_KEY", "invalid cross reference id", {f.name});
+        }
+        // Linking to a record takes read access to it, as in Salesforce.
+        // Without this check a user could attach children to records hidden
+        // from them -- changing their roll-ups, inheriting into their
+        // sharing -- and use the error to probe which ids exist.
+        if (!access.can_read(*target, *ref)) {
+            throw errors::bad_request("INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY",
+                                      "insufficient access rights on cross-reference id: " + id, {f.name});
         }
     }
 }
@@ -299,10 +319,17 @@ void RecordService::run_assignment_rules(Org& org, const Principal& who, const O
     }
     std::stable_sort(rules.begin(), rules.end(),
                      [](const AssignmentRule* a, const AssignmentRule* b) { return a->sort_order < b->sort_order; });
-    static size_t s_round_robin = 0;
     for (const AssignmentRule* rule : rules) {
         if (!formula::truthy(evaluate_formula(rule->criteria, org, obj, *r, nullptr, who))) continue;
-        const std::string& user_id = rule->user_ids[s_round_robin++ % rule->user_ids.size()];
+        // Per org and rule, under the org's exclusive lock. (A function-level
+        // static was shared by every org: a data race across tenants, and
+        // each org's rotation was skewed by the others'.)
+        size_t& next = org.assignment_cursor[rule->id];
+        const std::string& user_id = rule->user_ids[next++ % rule->user_ids.size()];
+        if (const Queue* q = org.find_queue(user_id); q != nullptr && q->supports(obj.name)) {
+            r->set("OwnerId", FieldValue::string(q->id));
+            return;
+        }
         const auth::User* u = org.users.find(user_id);
         if (u != nullptr && u->active) {
             r->set("OwnerId", FieldValue::string(u->id));
@@ -334,61 +361,263 @@ void RecordService::track_history(Org& org, const Principal& who, const ObjectDe
     }
 }
 
-void RecordService::update_rollups(Org& org, const ObjectDef& child_obj, const Record& child) const {
+void RecordService::recalc_rollup(Org& org, const Principal& who, const ObjectDef& parent_obj, const FieldDef& f,
+                                  const std::string& parent_id, int depth) const {
+    const Record* parent = org.db.table(parent_obj.name).get(parent_id);
+    // A parent in the recycle bin keeps its totals: they are right again
+    // when it and its children are restored together.
+    if (parent == nullptr || parent->is_deleted()) return;
+    const FieldValue result = compute_rollup(org, parent_obj, f, parent_id);
+    if (parent->get(f.name) == result) return;
+    const Record before = *parent;
+    Record updated = before;
+    updated.set(f.name, result);
+    updated.set(sysfield::kSystemModstamp, FieldValue::datetime(timeutil::now_ms()));
+    // Formulas on the parent may read the roll-up.
+    compute_formulas(org, who, parent_obj, &updated, &before);
+    ++updated.version;
+    org.db.put(updated);
+    if (hooks()) hooks()->saved(org, parent_obj, &before, updated);
+    // The parent may itself feed a roll-up further up.
+    refresh_rollups_at(org, who, parent_obj, &before, updated, depth + 1);
+}
+
+void RecordService::refresh_rollups_at(Org& org, const Principal& who, const ObjectDef& child_obj,
+                                       const Record* before, const Record& after, int depth) const {
+    if (depth > 5) return;  // roll-ups of roll-ups, a few levels at most
     for (const ObjectDef* parent_obj : org.schema.objects()) {
         for (const FieldDef& f : parent_obj->fields) {
             if (f.type != FieldType::RollupSummary || f.rollup.child_object != child_obj.name) continue;
-            const FieldValue& link = child.get(f.rollup.relationship_field);
-            if (link.kind() != ValueKind::String) continue;
-            const std::string parent_id = link.as_string();
-            storage::Table& parents = org.db.table(parent_obj->name);
-            const Record* parent = parents.get(parent_id);
-            if (parent == nullptr) continue;
+            // Both the parent it points at now and, if it moved or was
+            // detached, the one it left: only recalculating the current
+            // parent left the old one counting a child it no longer had.
+            std::vector<std::string> parents;
+            const FieldValue& now = after.get(f.rollup.relationship_field);
+            if (now.kind() == ValueKind::String) parents.push_back(now.as_string());
+            if (before != nullptr) {
+                const FieldValue& was = before->get(f.rollup.relationship_field);
+                if (was.kind() == ValueKind::String && was != now) parents.push_back(was.as_string());
+            }
+            for (const std::string& parent_id : parents) recalc_rollup(org, who, *parent_obj, f, parent_id, depth);
+        }
+    }
+}
 
-            const storage::Table* children = org.db.find_table(child_obj.name);
-            std::vector<std::string> child_ids;
-            if (const storage::Index* idx = children->index(f.rollup.relationship_field)) {
-                child_ids = idx->find(link);
+void RecordService::refresh_rollups(Org& org, const Principal& who, const ObjectDef& child_obj, const Record* before,
+                                    const Record& after) const {
+    refresh_rollups_at(org, who, child_obj, before, after, 0);
+}
+
+FieldValue compute_rollup(const Org& org, const ObjectDef& parent_obj, const FieldDef& f, const std::string& parent_id) {
+    const storage::Table* parents = org.db.find_table(parent_obj.name);
+    const Record* parent = parents ? parents->get(parent_id) : nullptr;
+    const ObjectDef* child_obj = org.schema.object(f.rollup.child_object);
+    const storage::Table* children = org.db.find_table(f.rollup.child_object);
+    std::vector<std::string> child_ids;
+    if (children != nullptr) {
+        if (const storage::Index* idx = children->index(f.rollup.relationship_field)) {
+            child_ids = idx->find(FieldValue::string(parent_id));
+        } else {
+            for (const auto& [cid, c] : children->rows()) {
+                if (c.text(f.rollup.relationship_field) == parent_id) child_ids.push_back(cid);
             }
-            const std::string target_currency =
-                parent->text("CurrencyIsoCode").empty() ? org.settings.currency : parent->text("CurrencyIsoCode");
-            int64_t count = 0;
-            double sum = 0;
-            FieldValue min, max;
-            for (const std::string& cid : child_ids) {
-                const Record* c = children->get(cid);
-                if (c == nullptr || c->is_deleted()) continue;
-                ++count;
-                if (f.rollup.op == "COUNT") continue;
-                const FieldValue& v = c->get(f.rollup.field);
-                if (v.is_null()) continue;
-                if (v.is_numeric()) {
-                    double amount = v.as_double();
-                    const FieldDef* src = child_obj.field(f.rollup.field);
-                    if (src != nullptr && src->value_type() == FieldType::Currency) {
-                        const std::string from =
-                            c->text("CurrencyIsoCode").empty() ? org.settings.currency : c->text("CurrencyIsoCode");
-                        amount = convert_currency(org.settings, amount, from, target_currency);
-                    }
-                    sum += amount;
-                    if (min.is_null() || amount < min.as_double()) min = FieldValue::number(amount);
-                    if (max.is_null() || amount > max.as_double()) max = FieldValue::number(amount);
-                } else {
-                    if (min.is_null() || v < min) min = v;
-                    if (max.is_null() || max < v) max = v;
+        }
+    }
+    const std::string target_currency = parent == nullptr || parent->text("CurrencyIsoCode").empty()
+                                            ? org.settings.currency
+                                            : parent->text("CurrencyIsoCode");
+    const FieldDef* src = child_obj != nullptr ? child_obj->field(f.rollup.field) : nullptr;
+    int64_t count = 0;
+    double sum = 0;
+    FieldValue min, max;
+    for (const std::string& cid : child_ids) {
+        const Record* c = children->get(cid);
+        // Check the link itself too, not only the index that led here.
+        if (c == nullptr || c->is_deleted() || c->text(f.rollup.relationship_field) != parent_id) continue;
+        ++count;
+        if (f.rollup.op == "COUNT") continue;
+        const FieldValue& v = c->get(f.rollup.field);
+        if (v.is_null()) continue;
+        if (v.is_numeric()) {
+            double amount = v.as_double();
+            if (src != nullptr && src->value_type() == FieldType::Currency) {
+                const std::string from =
+                    c->text("CurrencyIsoCode").empty() ? org.settings.currency : c->text("CurrencyIsoCode");
+                amount = convert_currency(org.settings, amount, from, target_currency);
+            }
+            sum += amount;
+            if (min.is_null() || amount < min.as_double()) min = FieldValue::number(amount);
+            if (max.is_null() || amount > max.as_double()) max = FieldValue::number(amount);
+        } else {
+            if (min.is_null() || v < min) min = v;
+            if (max.is_null() || max < v) max = v;
+        }
+    }
+    if (f.rollup.op == "COUNT") return FieldValue::integer(count);
+    if (f.rollup.op == "SUM") return FieldValue::number(sum);
+    if (f.rollup.op == "MIN") return min;
+    return max;
+}
+
+namespace {
+
+constexpr const char* kWorkflowQueue = "workflowQueue";
+constexpr size_t kMaxQueuedWorkflowActions = 10000;
+
+std::vector<QueuedWorkflowAction> load_queue(const Org& org) {
+    std::vector<QueuedWorkflowAction> out;
+    if (const json::Value* v = org.db.meta(kWorkflowQueue); v && v->is_array()) {
+        for (const json::Value& e : v->as_array()) out.push_back(QueuedWorkflowAction::from_json(e));
+    }
+    return out;
+}
+
+void store_queue(Org& org, const std::vector<QueuedWorkflowAction>& queue) {
+    json::Value arr = json::Value::array();
+    for (const QueuedWorkflowAction& e : queue) arr.push_back(e.to_json());
+    org.db.put_meta(kWorkflowQueue, arr);
+}
+
+/// When trigger `t` of a rule is due for record `r`; false when its date
+/// field is empty.
+bool trigger_due(const Org& org, const TimeTrigger& t, const Record& r, int64_t now, int64_t* due) {
+    int64_t base = now;
+    if (!t.date_field.empty()) {
+        const FieldValue& v = r.get(t.date_field);
+        if (v.kind() == ValueKind::Date) base = org.tz().start_of_day_utc(v.as_date());
+        else if (v.kind() == ValueKind::DateTime) base = v.as_datetime();
+        else return false;
+    }
+    *due = base + int64_t{t.offset_days} * timeutil::kMsPerDay + int64_t{t.offset_hours} * timeutil::kMsPerHour;
+    return true;
+}
+
+}  // namespace
+
+std::vector<QueuedWorkflowAction> RecordService::workflow_queue(const Org& org) {
+    return load_queue(org);
+}
+
+void RecordService::schedule_time_triggers(Org& org, const WorkflowRule& rule, const Record& r, bool fired) const {
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    bool changed = false;
+    const int64_t now = timeutil::now_ms();
+    for (size_t i = 0; i < rule.time_triggers.size(); ++i) {
+        auto it = std::find_if(queue.begin(), queue.end(), [&](const QueuedWorkflowAction& e) {
+            return e.rule_id == rule.id && e.trigger == i && e.record_id == r.id;
+        });
+        int64_t due = 0;
+        if (!trigger_due(org, rule.time_triggers[i], r, now, &due)) {
+            // The date it hangs on was cleared: nothing to run.
+            if (it != queue.end()) {
+                queue.erase(it);
+                changed = true;
+            }
+            continue;
+        }
+        if (it != queue.end()) {
+            // Already waiting: follow a changed date field, but don't push a
+            // trigger timed from the firing back each time the record saves.
+            if (!rule.time_triggers[i].date_field.empty() && it->due_at != due) {
+                it->due_at = due;
+                changed = true;
+            }
+            continue;
+        }
+        if (!fired) continue;
+        if (queue.size() >= kMaxQueuedWorkflowActions) {
+            log::warn("workflow", org.id(), ": time-based queue is full; not scheduling ", rule.name, " for ", r.id);
+            continue;
+        }
+        QueuedWorkflowAction e;
+        e.id = "0Wq" + crypto::to_hex(crypto::random_bytes(8));
+        e.rule_id = rule.id;
+        e.trigger = i;
+        e.object = r.object;
+        e.record_id = r.id;
+        e.due_at = due;
+        e.queued_at = now;
+        queue.push_back(std::move(e));
+        changed = true;
+    }
+    if (changed) store_queue(org, queue);
+}
+
+void RecordService::unschedule_time_triggers(Org& org, const std::string& rule_id, const std::string& record_id) const {
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    const size_t before = queue.size();
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+                               [&](const QueuedWorkflowAction& e) {
+                                   return e.rule_id == rule_id && (record_id.empty() || e.record_id == record_id);
+                               }),
+                queue.end());
+    if (queue.size() != before) store_queue(org, queue);
+}
+
+void RecordService::execute_actions(Org& org, const Principal& who, const ObjectDef& obj, const Record& r,
+                                    const Record* before, const WorkflowRule& rule,
+                                    const std::vector<WorkflowAction>& actions, const char* event,
+                                    json::Value* updates) {
+    for (const WorkflowAction& action : actions) {
+        switch (action.type) {
+            case WorkflowAction::Type::FieldUpdate: {
+                const FieldDef* f = obj.field(action.field);
+                if (f == nullptr || !f->is_createable()) {
+                    log::warn("workflow", rule.name, ": can't update field ", action.field);
+                    break;
                 }
+                const FieldValue v = evaluate_formula(action.value_formula, org, obj, r, before, who);
+                if (v == r.get(f->name)) break;
+                json::Value jv;
+                if (v.kind() == ValueKind::Bool) jv = json::Value(v.as_bool());
+                else if (v.is_numeric()) jv = json::Value(v.as_double());
+                else if (!v.is_null()) jv = json::Value(v.to_text());
+                updates->set(f->name, std::move(jv));
+                break;
             }
-            FieldValue result;
-            if (f.rollup.op == "COUNT") result = FieldValue::integer(count);
-            else if (f.rollup.op == "SUM") result = FieldValue::number(sum);
-            else if (f.rollup.op == "MIN") result = min;
-            else result = max;
-            if (parent->get(f.name) == result) continue;
-            Record updated = *parent;
-            updated.set(f.name, result);
-            updated.set(sysfield::kSystemModstamp, FieldValue::datetime(timeutil::now_ms()));
-            ++updated.version;
-            org.db.put(updated);
+            case WorkflowAction::Type::CreateTask: {
+                json::Value task = json::Value::object();
+                task.set("Subject", action.subject.empty() ? rule.name : action.subject);
+                task.set("ActivityDate",
+                         timeutil::format_date(org.tz().local_date(timeutil::now_ms()) + action.due_in_days));
+                std::string owner = r.owner_id();
+                if (action.recipient == "creator") owner = r.text("CreatedById");
+                else if (action.recipient != "owner") owner = action.recipient;
+                // A queue can't own a task: it goes to whoever saved the record.
+                if (!owner.empty() && !is_queue_id(owner)) task.set("OwnerId", owner);
+                const ObjectDef& task_obj = require_object(org, "Task");
+                const FieldDef* what = task_obj.field("WhatId");
+                if (reference_allowed(*what, obj.name)) task.set("WhatId", r.id);
+                else if (reference_allowed(*task_obj.field("WhoId"), obj.name)) task.set("WhoId", r.id);
+                SaveOptions opts;
+                opts.run_workflows = false;
+                create_locked(org, Principal::system_for(who.org, who.user_id), task_obj, task, opts);
+                break;
+            }
+            case WorkflowAction::Type::Webhook: {
+                if (hooks() == nullptr) break;
+                json::Value payload = json::Value::object();
+                payload.set("event", event);
+                payload.set("rule", rule.name);
+                payload.set("object", obj.name);
+                const Principal system = Principal::system_for(who.org);
+                AccessChecker sys(org, system);
+                payload.set("record", record_to_api_json(obj, r, sys));
+                hooks()->webhook(org, action.webhook_id, payload);
+                break;
+            }
+            case WorkflowAction::Type::EmailAlert: {
+                if (hooks() == nullptr) break;
+                std::string to = r.owner_id();
+                if (action.recipient == "creator") to = r.text("CreatedById");
+                else if (action.recipient != "owner") to = action.recipient;
+                // An owning queue's members each get the alert.
+                for (const std::string& user : org.owner_recipients(to)) {
+                    hooks()->email(org, user, action.subject.empty() ? rule.name : action.subject,
+                                   obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
+                }
+                break;
+            }
         }
     }
 }
@@ -399,81 +628,94 @@ void RecordService::run_workflows(Org& org, const Principal& who, const ObjectDe
         log::warn("workflow", org.id(), ": re-evaluation depth exceeded on ", r.id);
         return;
     }
-    WorkflowDepthGuard{t_workflow_depth};
+    // A named guard: "WorkflowDepthGuard{t_workflow_depth};" made a temporary
+    // that was destroyed immediately, so depth never grew and a workflow
+    // that re-triggered itself recursed until the stack overflowed.
+    const WorkflowDepthGuard guard(t_workflow_depth);
 
     const bool created = before == nullptr;
     json::Value updates = json::Value::object();
     for (const WorkflowRule& rule : org.automation.workflow_rules) {
         if (!rule.active || !str::iequals(rule.object, obj.name)) continue;
-        if (created ? !rule.on_create : !rule.on_update) continue;
-        if (!formula::truthy(evaluate_formula(rule.criteria, org, obj, r, before, who))) continue;
+        const bool applies = created ? rule.on_create : rule.on_update;
+        const bool has_triggers = !rule.time_triggers.empty();
+        if (!applies && !(has_triggers && !created)) continue;
+        const bool matches = formula::truthy(evaluate_formula(rule.criteria, org, obj, r, before, who));
+        if (has_triggers && !created) {
+            // Waiting actions are dropped once the record stops meeting the
+            // criteria, and follow a change to the date they're timed from.
+            if (!matches) {
+                unschedule_time_triggers(org, rule.id, r.id);
+                continue;
+            }
+            schedule_time_triggers(org, rule, r, /*fired=*/false);
+        }
+        if (!applies || !matches) continue;
         if (!created && rule.only_when_newly_true &&
             formula::truthy(evaluate_formula(rule.criteria, org, obj, *before, nullptr, who))) {
             continue;
         }
-        for (const WorkflowAction& action : rule.actions) {
-            switch (action.type) {
-                case WorkflowAction::Type::FieldUpdate: {
-                    const FieldDef* f = obj.field(action.field);
-                    if (f == nullptr || !f->is_createable()) {
-                        log::warn("workflow", rule.name, ": can't update field ", action.field);
-                        break;
-                    }
-                    const FieldValue v = evaluate_formula(action.value_formula, org, obj, r, before, who);
-                    if (v == r.get(f->name)) break;
-                    json::Value jv;
-                    if (v.kind() == ValueKind::Bool) jv = json::Value(v.as_bool());
-                    else if (v.is_numeric()) jv = json::Value(v.as_double());
-                    else if (!v.is_null()) jv = json::Value(v.to_text());
-                    updates.set(f->name, std::move(jv));
-                    break;
-                }
-                case WorkflowAction::Type::CreateTask: {
-                    json::Value task = json::Value::object();
-                    task.set("Subject", action.subject.empty() ? rule.name : action.subject);
-                    task.set("ActivityDate",
-                             timeutil::format_date(org.tz().local_date(timeutil::now_ms()) + action.due_in_days));
-                    std::string owner = r.owner_id();
-                    if (action.recipient == "creator") owner = r.text("CreatedById");
-                    else if (action.recipient != "owner") owner = action.recipient;
-                    if (!owner.empty()) task.set("OwnerId", owner);
-                    const ObjectDef& task_obj = require_object(org, "Task");
-                    const FieldDef* what = task_obj.field("WhatId");
-                    if (reference_allowed(*what, obj.name)) task.set("WhatId", r.id);
-                    else if (reference_allowed(*task_obj.field("WhoId"), obj.name)) task.set("WhoId", r.id);
-                    SaveOptions opts;
-                    opts.run_workflows = false;
-                    create_locked(org, Principal::system_for(who.org, who.user_id), task_obj, task, opts);
-                    break;
-                }
-                case WorkflowAction::Type::Webhook: {
-                    if (hooks_ == nullptr) break;
-                    json::Value payload = json::Value::object();
-                    payload.set("event", created ? "created" : "updated");
-                    payload.set("rule", rule.name);
-                    payload.set("object", obj.name);
-                    const Principal system = Principal::system_for(who.org);
-                    AccessChecker sys(org, system);
-                    payload.set("record", record_to_api_json(obj, r, sys));
-                    hooks_->webhook(org, action.webhook_id, payload);
-                    break;
-                }
-                case WorkflowAction::Type::EmailAlert: {
-                    if (hooks_ == nullptr) break;
-                    std::string to = r.owner_id();
-                    if (action.recipient == "creator") to = r.text("CreatedById");
-                    else if (action.recipient != "owner") to = action.recipient;
-                    hooks_->email(org, to, action.subject.empty() ? rule.name : action.subject,
-                                  obj.label + " " + record_name(obj, r) + " matched workflow rule " + rule.name);
-                    break;
-                }
-            }
-        }
+        execute_actions(org, who, obj, r, before, rule, rule.actions, created ? "created" : "updated", &updates);
+        if (has_triggers) schedule_time_triggers(org, rule, r, /*fired=*/true);
     }
     if (updates.size() > 0) {
         SaveOptions opts;
         update_locked(org, Principal::system_for(who.org, who.user_id), obj, r.id, updates, opts);
     }
+}
+
+size_t RecordService::run_time_triggers(const std::shared_ptr<Org>& org_ptr, int64_t now_ms) {
+    Org& org = *org_ptr;
+    {
+        // Most minutes nothing is due: look under the shared lock first.
+        OrgReadLock peek(org);
+        const std::vector<QueuedWorkflowAction> queue = load_queue(org);
+        if (std::none_of(queue.begin(), queue.end(), [&](const QueuedWorkflowAction& e) { return e.due_at <= now_ms; })) {
+            return 0;
+        }
+    }
+    AtomicScope scope(org, hooks_);
+    std::vector<QueuedWorkflowAction> queue = load_queue(org);
+    std::vector<QueuedWorkflowAction> due;
+    std::vector<QueuedWorkflowAction> waiting;
+    for (QueuedWorkflowAction& e : queue) (e.due_at <= now_ms ? due : waiting).push_back(std::move(e));
+    if (due.empty()) {
+        scope.commit();
+        return 0;
+    }
+    store_queue(org, waiting);  // taken off first: running one may schedule others
+    size_t ran = 0;
+    for (const QueuedWorkflowAction& e : due) {
+        const WorkflowRule* rule = nullptr;
+        for (const WorkflowRule& w : org.automation.workflow_rules) {
+            if (w.id == e.rule_id) rule = &w;
+        }
+        if (rule == nullptr || !rule->active || e.trigger >= rule->time_triggers.size()) continue;
+        const ObjectDef* obj = org.schema.object(e.object);
+        const storage::Table* t = org.db.find_table(e.object);
+        const Record* stored = t ? t->get(e.record_id) : nullptr;
+        if (obj == nullptr || stored == nullptr || stored->is_deleted()) continue;
+        const Record r = *stored;
+        // As the owner; a queue isn't a user, so then as no one in particular.
+        const Principal system = Principal::system_for(org_ptr, is_queue_id(r.owner_id()) ? std::string() : r.owner_id());
+        // One action that fails (say, a validation rule rejects its field
+        // update) is logged and dropped; the others still run.
+        try {
+            SavepointGuard savepoint;
+            if (formula::truthy(evaluate_formula(rule->criteria, org, *obj, r, nullptr, system))) {
+                json::Value updates = json::Value::object();
+                execute_actions(org, system, *obj, r, nullptr, *rule, rule->time_triggers[e.trigger].actions,
+                                "scheduled", &updates);
+                if (updates.size() > 0) update_locked(org, system, *obj, r.id, updates, SaveOptions{});
+                ++ran;
+            }
+            savepoint.release();
+        } catch (const ApiError& err) {
+            log::warn("workflow", org.id(), ": time-based action of ", rule->name, " on ", r.id, " failed: ", err.what());
+        }
+    }
+    scope.commit();
+    return ran;
 }
 
 // ---- save pipeline ----------------------------------------------------------
@@ -490,6 +732,13 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
     draft.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
     draft.set(sysfield::kSystemModstamp, FieldValue::datetime(now));
 
+    if (before == nullptr) {
+        // A new parent has no children: its counts and sums start at 0
+        // rather than empty.
+        for (const FieldDef& f : obj.fields) {
+            if (f.type == FieldType::RollupSummary) draft.set(f.name, compute_rollup(org, obj, f, draft.id));
+        }
+    }
     compute_formulas(org, who, obj, &draft, before);
     check_required(obj, draft);
     check_unique(org, obj, draft);
@@ -500,11 +749,31 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
         if (matching_changed) check_duplicates(org, obj, draft);
     }
 
+    // New records need room under the org's data storage limit. (Updates
+    // and deletes stay possible, so an org over its limit can clean up.)
+    if (before == nullptr && org.settings.storage_mb > 0 &&
+        org.db.approximate_bytes() >= static_cast<uint64_t>(org.settings.storage_mb) * 1024 * 1024) {
+        throw errors::bad_request("STORAGE_LIMIT_EXCEEDED", "The organization has used all of its " +
+                                                                std::to_string(org.settings.storage_mb) +
+                                                                " MB of data storage");
+    }
     draft.version = before == nullptr ? 1 : before->version + 1;
     org.db.put(draft);
     if (before != nullptr) track_history(org, who, obj, *before, draft);
-    update_rollups(org, obj, draft);
-    if (hooks_) hooks_->saved(org, obj, before, draft);
+    refresh_rollups(org, who, obj, before, draft);
+    if (hooks()) hooks()->saved(org, obj, before, draft);
+    // A record that lands in a queue: its members hear about it.
+    if (const std::string owner = draft.owner_id();
+        is_queue_id(owner) && hooks() != nullptr && (before == nullptr || before->owner_id() != owner)) {
+        if (const Queue* q = org.find_queue(owner)) {
+            for (const std::string& member : org.owner_recipients(owner)) {
+                if (member == who.user_id) continue;
+                hooks()->email(org, member, obj.label + " " + record_name(obj, draft) + " is in queue " + q->name,
+                               "A " + obj.label + " was added to the " + q->name +
+                                   " queue. Accept it to make it yours: " + draft.id);
+            }
+        }
+    }
     if (options.run_workflows) run_workflows(org, who, obj, draft, before);
     const Record* stored = org.db.table(obj.name).get(draft.id);
     return stored ? *stored : draft;
@@ -512,6 +781,9 @@ Record RecordService::save(Org& org, const Principal& who, const ObjectDef& obj,
 
 Record RecordService::create_locked(Org& org, const Principal& who, const ObjectDef& obj, const json::Value& fields,
                                     const SaveOptions& options) {
+    // If this fails, undo whatever it did, so a caller that catches the
+    // error and carries on (say, with the next record) keeps a clean state.
+    SavepointGuard savepoint;
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Create);
     if (obj.name == "User") throw errors::bad_request("INVALID_TYPE", "Use the users API to create users");
@@ -522,13 +794,15 @@ Record RecordService::create_locked(Org& org, const Principal& who, const Object
     apply_fields(org, access, obj, fields, Mode::Create, &draft);
     const bool owner_given = !draft.get("OwnerId").is_null();
     apply_defaults(org, who, obj, &draft);
-    check_references(org, obj, draft, nullptr);
+    check_references(org, access, obj, draft, nullptr);
     assign_autonumbers(org, obj, &draft);
     if (options.run_assignment_rules && !owner_given && (obj.name == "Lead" || obj.name == "Case")) {
         run_assignment_rules(org, who, obj, &draft);
     }
     apply_standard_behavior(org, obj, &draft, nullptr, fields);
-    return save(org, who, obj, std::move(draft), nullptr, options);
+    Record saved = save(org, who, obj, std::move(draft), nullptr, options);
+    savepoint.release();
+    return saved;
 }
 
 Record RecordService::create(const Principal& who, const std::string& object, const json::Value& fields,
@@ -538,9 +812,9 @@ Record RecordService::create(const Principal& who, const std::string& object, co
     const ObjectDef* obj = nullptr;
     bool owner_given = false;
     {
-        // Build and validate the draft under a shared lock so that expensive
-        // default-value formulas and reference checks don't block readers.
-        std::shared_lock<std::shared_mutex> lock(org.mutex());
+        // Build the draft under a shared lock so that expensive default-value
+        // formulas don't block readers.
+        engine::OrgReadLock lock(org);
         obj = &require_object(org, object);
         AccessChecker access(org, who);
         access.require_object(*obj, ObjectOp::Create);
@@ -551,20 +825,32 @@ Record RecordService::create(const Principal& who, const std::string& object, co
         apply_fields(org, access, *obj, fields, Mode::Create, &draft);
         owner_given = !draft.get("OwnerId").is_null();
         apply_defaults(org, who, *obj, &draft);
-        check_references(org, *obj, draft, nullptr);
-        assign_autonumbers(org, *obj, &draft);
     }
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    // One transaction for the whole save -- the record, and everything its
+    // automation does -- so that a failure anywhere (a workflow action, a
+    // roll-up...) undoes all of it. Inside a request's transaction, a
+    // savepoint.
+    AtomicScope scope(org, hooks_);
     obj = &require_object(org, object);
+    // Under the exclusive lock: checked under the shared one, a referenced
+    // record could be deleted before this one was saved.
+    check_references(org, AccessChecker(org, who), *obj, draft, nullptr);
+    // Auto-numbers advance the org's counters and write them to the log, so
+    // they need the exclusive lock (under the shared one above, concurrent
+    // creates raced on both).
+    assign_autonumbers(org, *obj, &draft);
     if (options.run_assignment_rules && !owner_given && (obj->name == "Lead" || obj->name == "Case")) {
         run_assignment_rules(org, who, *obj, &draft);
     }
     apply_standard_behavior(org, *obj, &draft, nullptr, fields);
-    return save(org, who, *obj, std::move(draft), nullptr, options);
+    Record saved = save(org, who, *obj, std::move(draft), nullptr, options);
+    scope.commit();
+    return saved;
 }
 
 Record RecordService::update_locked(Org& org, const Principal& who, const ObjectDef& obj, const std::string& id,
                                     const json::Value& fields, const SaveOptions& options) {
+    SavepointGuard savepoint;  // see create_locked
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Edit);
     std::string id18;
@@ -586,26 +872,42 @@ Record RecordService::update_locked(Org& org, const Principal& who, const Object
     if (draft.get("OwnerId") != before.get("OwnerId") && !access.can_delete(obj, before)) {
         throw errors::forbidden("Only the owner, their managers or an administrator can transfer this record");
     }
-    check_references(org, obj, draft, &before);
+    check_references(org, access, obj, draft, &before);
     apply_standard_behavior(org, obj, &draft, &before, fields);
-    return save(org, who, obj, std::move(draft), &before, options);
+    Record saved = save(org, who, obj, std::move(draft), &before, options);
+    savepoint.release();
+    return saved;
 }
 
 Record RecordService::update(const Principal& who, const std::string& object, const std::string& id,
                              const json::Value& fields, const SaveOptions& options) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
-    return update_locked(org, who, require_object(org, object), id, fields, options);
+    AtomicScope scope(org, hooks_);
+    Record saved = update_locked(org, who, require_object(org, object), id, fields, options);
+    scope.commit();
+    return saved;
 }
 
 RecordService::UpsertResult RecordService::upsert(const Principal& who, const std::string& object,
                                                   const std::string& external_field, const std::string& external_value,
                                                   const json::Value& fields, const SaveOptions& options) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
+    UpsertResult result = upsert_locked(org, who, object, external_field, external_value, fields, options);
+    scope.commit();
+    return result;
+}
+
+RecordService::UpsertResult RecordService::upsert_locked(Org& org, const Principal& who, const std::string& object,
+                                                         const std::string& external_field,
+                                                         const std::string& external_value, const json::Value& fields,
+                                                         const SaveOptions& options) {
     const ObjectDef& obj = require_object(org, object);
     const FieldDef* key = obj.field(external_field);
-    if (key == nullptr) throw errors::not_found("Provided external ID field does not exist or is not accessible: " + external_field);
+    // Matching on a field the caller can't read would reveal its values.
+    if (key == nullptr || !AccessChecker(org, who).field_readable(obj, *key)) {
+        throw errors::not_found("Provided external ID field does not exist or is not accessible: " + external_field);
+    }
     if (key->name == "Id") {
         UpsertResult r;
         r.record = update_locked(org, who, obj, external_value, fields, options);
@@ -636,22 +938,17 @@ RecordService::UpsertResult RecordService::upsert(const Principal& who, const st
         return result;
     }
 
-    AccessChecker access(org, who);
-    access.require_object(obj, ObjectOp::Edit);
-    const Record* existing = table.get(matches[0]);
-    if (!access.can_edit(obj, *existing)) throw errors::forbidden();
-    const Record before = *existing;
-    Record draft = before;
-    apply_fields(org, access, obj, fields, Mode::Upsert, &draft);
-    check_references(org, obj, draft, &before);
-    apply_standard_behavior(org, obj, &draft, &before, fields);
-    result.record = save(org, who, obj, std::move(draft), &before, options);
+    // An upsert that matches is an update and gets every update check:
+    // field-level security, approval locks, If-Match and the owner-transfer
+    // rule. (A separate path here used to skip all of them.)
+    result.record = update_locked(org, who, obj, matches[0], fields, options);
     return result;
 }
 
 // ---- delete / undelete --------------------------------------------------------
 
 void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDef& obj, const std::string& id) {
+    SavepointGuard savepoint;  // see create_locked
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Delete);
     std::string id18;
@@ -664,6 +961,7 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
     if (!who.system && !who.profile.modify_all_data && record_locked(org, id18)) {
         throw errors::bad_request("ENTITY_IS_LOCKED", "This record is locked while it is pending approval");
     }
+    check_standard_delete(org, obj, *existing);
 
     for (const meta::ChildRelationship& rel : obj.children) {
         if (rel.delete_rule != meta::DeleteRule::Restrict) continue;
@@ -687,14 +985,17 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
         storage::Table& t = org.db.table(cur_obj->name);
         const Record* rec = t.get(cur_id);
         if (rec == nullptr || rec->is_deleted()) continue;
-        Record deleted = *rec;
+        const Record was = *rec;
+        Record deleted = was;
         deleted.set(sysfield::kIsDeleted, FieldValue::boolean(true));
         deleted.set(sysfield::kLastModifiedDate, FieldValue::datetime(now));
         deleted.set(sysfield::kLastModifiedById, FieldValue::string(who.user_id));
         deleted.set(kDeleteBatch, FieldValue::string(batch));
         ++deleted.version;
         org.db.put(deleted);
-        if (hooks_) hooks_->deleted(org, *cur_obj, deleted);
+        if (hooks()) hooks()->deleted(org, *cur_obj, deleted);
+        // Its parent's roll-ups no longer count it.
+        refresh_rollups(org, who, *cur_obj, &was, deleted);
 
         for (const meta::ChildRelationship& rel : cur_obj->children) {
             const ObjectDef* child_obj = org.schema.object(rel.child_object);
@@ -709,25 +1010,29 @@ void RecordService::remove_locked(Org& org, const Principal& who, const ObjectDe
                 if (rel.delete_rule == meta::DeleteRule::Cascade) {
                     pending.emplace_back(child_obj, cid);
                 } else if (rel.delete_rule == meta::DeleteRule::SetNull) {
-                    Record updated = *child;
+                    const Record was = *child;
+                    Record updated = was;
                     updated.set(rel.field, FieldValue::null());
                     ++updated.version;
                     org.db.put(updated);
+                    refresh_rollups(org, who, *child_obj, &was, updated);
                 }
             }
         }
     }
+    savepoint.release();
 }
 
 void RecordService::remove(const Principal& who, const std::string& object, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     remove_locked(org, who, require_object(org, object), id);
+    scope.commit();
 }
 
 Record RecordService::undelete(const Principal& who, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     std::string id18;
     if (!ids::normalize(id, &id18)) throw errors::bad_request("MALFORMED_ID", "Malformed id: " + id);
     const ObjectDef* obj = object_for_id(org, id18);
@@ -737,10 +1042,13 @@ Record RecordService::undelete(const Principal& who, const std::string& id) {
     if (rec == nullptr) throw errors::not_found();
     if (!rec->is_deleted()) throw errors::bad_request("UNDELETE_FAILED", "Entity is not in the recycle bin");
     AccessChecker access(org, who);
+    // Restoring takes the same object permission as deleting.
+    access.require_object(*obj, ObjectOp::Delete);
     if (!access.can_delete(*obj, *rec)) throw errors::forbidden();
 
     const std::string batch = rec->text(kDeleteBatch);
     Record restored;
+    std::vector<std::pair<const ObjectDef*, Record>> restored_all;
     for (const ObjectDef* o : org.schema.objects()) {
         storage::Table* t = &org.db.table(o->name);
         std::vector<Record> to_restore;
@@ -755,16 +1063,21 @@ Record RecordService::undelete(const Principal& who, const std::string& id) {
             r.set(sysfield::kLastModifiedDate, FieldValue::datetime(timeutil::now_ms()));
             ++r.version;
             org.db.put(r);
-            if (hooks_) hooks_->undeleted(org, *o, r);
+            if (hooks()) hooks()->undeleted(org, *o, r);
             if (r.id == id18) restored = r;
+            restored_all.emplace_back(o, r);
         }
     }
+    // Once everything in the batch is back, their parents count them again.
+    for (const auto& [o, r] : restored_all) refresh_rollups(org, who, *o, nullptr, r);
+    if (const Record* now = table.get(id18)) restored = *now;
+    scope.commit();
     return restored;
 }
 
 void RecordService::purge(const Principal& who, const std::string& id) {
     Org& org = *who.org;
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     std::string id18;
     if (!ids::normalize(id, &id18)) throw errors::bad_request("MALFORMED_ID", "Malformed id: " + id);
     const ObjectDef* obj = object_for_id(org, id18);
@@ -775,24 +1088,26 @@ void RecordService::purge(const Principal& who, const std::string& id) {
     AccessChecker access(org, who);
     if (!access.can_delete(*obj, *rec)) throw errors::forbidden();
     org.db.erase(obj->name, id18);
+    scope.commit();
 }
 
 size_t RecordService::purge_expired(Org& org, int64_t now_ms) {
-    std::unique_lock<std::shared_mutex> lock(org.mutex());
+    AtomicScope scope(org, hooks_);
     const int64_t cutoff = now_ms - static_cast<int64_t>(org.settings.recycle_bin_days) * timeutil::kMsPerDay;
     size_t purged = 0;
     for (const std::string& name : org.db.table_names()) {
-        auto& rows = org.db.table(name).mutable_rows();
-        for (auto it = rows.begin(); it != rows.end(); ++it) {
-            const Record& r = it->second;
+        // Collect first: Database::erase() removes from the map being
+        // iterated, which invalidated the loop's iterator.
+        std::vector<std::string> expired;
+        for (const auto& [id, r] : org.db.table(name).rows()) {
             if (!r.is_deleted()) continue;
             const FieldValue& when = r.get(sysfield::kLastModifiedDate);
-            if (when.kind() == ValueKind::DateTime && when.as_datetime() < cutoff) {
-                org.db.erase(name, it->first);
-                ++purged;
-            }
+            if (when.kind() == ValueKind::DateTime && when.as_datetime() < cutoff) expired.push_back(id);
         }
+        for (const std::string& id : expired) org.db.erase(name, id);
+        purged += expired.size();
     }
+    scope.commit();
     if (purged > 0) log::info("recyclebin", org.id(), ": purged ", purged, " records");
     return purged;
 }
@@ -801,7 +1116,7 @@ size_t RecordService::purge_expired(Org& org, int64_t now_ms) {
 
 Record RecordService::get(const Principal& who, const std::string& object, const std::string& id) {
     Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     const ObjectDef& obj = require_object(org, object);
     AccessChecker access(org, who);
     access.require_object(obj, ObjectOp::Read);
@@ -819,12 +1134,19 @@ std::vector<HistoryEntry> RecordService::history(const Principal& who, const std
                                                  const std::string& id) {
     const Record r = get(who, object, id);
     Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     std::vector<HistoryEntry> out;
     const storage::Table* t = org.db.find_table(kHistoryTable);
     if (t == nullptr) return out;
+    const ObjectDef& obj = require_object(org, r.object);
+    AccessChecker access(org, who);
     for (const auto& [hid, h] : t->rows()) {
         if (h.text("ParentId") != r.id) continue;
+        // History shows old and new values, so it's subject to the same
+        // field-level security as the field itself. Entries for fields that
+        // no longer exist can't be checked and are left out.
+        const FieldDef* field = obj.field(h.text("Field"));
+        if (field == nullptr || !access.field_readable(obj, *field)) continue;
         HistoryEntry e;
         e.id = hid;
         e.record_id = r.id;

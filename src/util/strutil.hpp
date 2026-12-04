@@ -61,4 +61,8 @@ std::string ellipsize(std::string_view s, size_t max_len);
 /// Human-readable byte counts: "512 B", "1.5 KB", "20 MB".
 std::string format_bytes(uint64_t bytes);
 
+/// The message for an errno value. Thread-safe, unlike std::strerror,
+/// which may return a buffer shared by every thread.
+std::string errno_text(int error_number);
+
 }  // namespace tcrm::str

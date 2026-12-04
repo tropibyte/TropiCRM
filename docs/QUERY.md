@@ -19,7 +19,8 @@ case-insensitive.
 
 Every query runs as the calling user: records they can't see are skipped,
 and fields hidden by field-level security can't be selected, filtered or
-sorted on.
+sorted on. A parent record the user can't see, reached through a lookup,
+is treated like an empty lookup.
 
 ---
 
@@ -57,7 +58,8 @@ Parent fields come back as nested objects:
 {"attributes": {…}, "Id": "003…", "Name": "Hank Scorpio", "Account": {"Name": "Globex", "Owner": {"Name": "Ada Admin"}}}
 ```
 
-When the lookup is empty the relationship is `null`.
+When the lookup is empty, or points at a record the caller can't see, the
+parent's fields are `null`.
 
 ### Child subqueries
 
@@ -102,6 +104,27 @@ tighter than `OR`.
 SELECT Name FROM Lead WHERE (Status = 'Open' OR Status = 'Working') AND NOT Company LIKE 'Test%'
 SELECT Name FROM Account WHERE Id IN ('001…', '001…')
 ```
+
+### Semi-joins and anti-joins
+
+`IN` and `NOT IN` also take a subquery that selects one Id or lookup field
+of another object, compared with an Id or lookup field of this one:
+
+```sql
+-- Accounts that have won an opportunity
+SELECT Name FROM Account WHERE Id IN (SELECT AccountId FROM Opportunity WHERE IsWon = true)
+-- Accounts with no opportunity at all
+SELECT Name FROM Account WHERE Id NOT IN (SELECT AccountId FROM Opportunity)
+-- Contacts at energy companies
+SELECT LastName FROM Contact WHERE AccountId IN (SELECT Id FROM Account WHERE Industry = 'Energy')
+```
+
+The subquery runs once, as the same user: records and fields they can't
+see don't count, so a semi-join never reveals that a hidden record exists.
+It takes a `WHERE` clause but no `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`
+or `OFFSET`, and can't contain another semi-join. A semi-join can be
+combined with any other condition, inside `AND`, `OR` and `NOT`, and used
+with aggregate queries, but not in `HAVING`.
 
 ### Literals
 
@@ -241,6 +264,7 @@ not_expr     := [NOT] primary
 primary      := ( condition ) | comparison
 comparison   := operand_lhs op value
               | operand_lhs [NOT] IN ( value {, value} )
+              | path [NOT] IN ( SELECT path FROM object [WHERE condition] )
               | operand_lhs [NOT] LIKE string
               | operand_lhs (INCLUDES | EXCLUDES) ( value {, value} )
 operand_lhs  := path | aggregate

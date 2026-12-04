@@ -7,11 +7,28 @@
 
 #include "api/context.hpp"
 #include "engine/records.hpp"
+#include "util/crypto.hpp"
 #include "util/strutil.hpp"
+#include "util/time.hpp"
 #include "util/url.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
+
+/// /metrics lists every org with its name and usage, so it needs either the
+/// platform admin key or the scrape token configured as metrics.token_sha256
+/// (sent as "Authorization: Bearer <token>", which Prometheus supports).
+void require_metrics_access(ApiContext& ctx, const http::Request& req) {
+    if (ctx.auth.is_platform_admin(req)) return;
+    const std::string expected = str::to_lower(ctx.config.get("metrics.token_sha256"));
+    const std::string header = req.headers.get("Authorization");
+    if (!expected.empty() && str::istarts_with(header, "Bearer ")) {
+        const std::string token(str::trim(std::string_view(header).substr(7)));
+        if (!token.empty() && crypto::constant_time_equals(crypto::to_hex(crypto::sha256(token)), expected)) return;
+    }
+    throw ApiError(403, "INSUFFICIENT_ACCESS", "Metrics require the metrics token or the platform administrator key");
+}
 
 /// Web forms post either form-encoded or JSON bodies.
 json::Value form_fields(const http::Request& req) {
@@ -32,6 +49,23 @@ std::string default_owner(const engine::Org& org) {
     return {};
 }
 
+/// Whether a web form may redirect to `ret_url`: an http(s) URL whose host
+/// the org has listed. Anything else would make the public endpoint an open
+/// redirect, sending visitors from the org's form to any site at all.
+bool return_url_allowed(const engine::Org& org, const std::string& ret_url) {
+    url::Url u;
+    if (ret_url.empty() || !url::parse_url(ret_url, &u)) return false;
+    const std::string host = str::to_lower(u.host);
+    for (const std::string& allowed : org.settings.web_form_return_hosts) {
+        if (allowed == host) return true;
+        if (str::istarts_with(allowed, "*.") && host.size() > allowed.size() - 1 &&
+            str::iends_with(host, std::string_view(allowed).substr(1))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 http::Response web_form(ApiContext& ctx, http::Request& req, const std::string& object) {
     json::Value fields = form_fields(req);
     std::string org_id = req.query_param("oid");
@@ -42,9 +76,13 @@ http::Response web_form(ApiContext& ctx, http::Request& req, const std::string& 
     auto org = ctx.registry.find(org_id);
     if (org == nullptr || !org->active()) throw errors::not_found("Unknown organization");
     Record created;
+    bool redirect_allowed = false;
     {
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
+        // The lead or case and everything its automation does (assignment,
+        // workflow tasks, email) commit together or not at all.
+        engine::AtomicScope scope(*org, ctx.records.real_hooks());
         if (!org->settings.web_forms) throw ApiError(403, "WEB_FORMS_DISABLED", "Web forms are disabled for this org");
+        redirect_allowed = return_url_allowed(*org, ret_url);
         const meta::ObjectDef* obj = org->schema.object(object);
         const engine::Principal system = engine::Principal::system_for(org, default_owner(*org));
         if (object == "Case") {
@@ -60,11 +98,28 @@ http::Response web_form(ApiContext& ctx, http::Request& req, const std::string& 
         } else if (!fields.contains("LeadSource")) {
             fields.set("LeadSource", "Web");
         }
+        // The record is saved as the system, which may write any field, but
+        // the values come from anonymous visitors: they get only the fields
+        // a user could set on a new record. (Otherwise a form post could set
+        // IsConverted and the Converted* lookups, CreatedById, or pick the
+        // owner and skip the assignment rules.)
+        std::vector<std::string> refused;
+        for (const auto& [key, value] : fields.as_object()) {
+            const meta::FieldDef* f = obj->field(key);
+            if (f != nullptr && (!f->is_createable() || f->name == "OwnerId" || f->name == "Id")) {
+                refused.push_back(f->name);
+            }
+        }
+        if (!refused.empty()) {
+            throw errors::bad_request("INVALID_FIELD_FOR_INSERT_UPDATE",
+                                      "Web forms can't set: " + str::join(refused, ", "), refused);
+        }
         engine::SaveOptions opts;
         opts.allow_duplicates = true;
         created = ctx.records.create_locked(*org, system, *obj, fields, opts);
+        scope.commit();
     }
-    if (!ret_url.empty()) {
+    if (redirect_allowed) {
         http::Response redirect;
         redirect.status = 303;
         redirect.headers.set("Location", ret_url);
@@ -87,7 +142,8 @@ void register_public_routes(http::Router& r, ApiContext& ctx) {
     r.post("/services/web2case", [&ctx](http::Request& req) { return web_form(ctx, req, "Case"); });
 
     // Prometheus exposition for the operations dashboard.
-    r.get("/metrics", [&ctx](http::Request&) {
+    r.get("/metrics", [&ctx](http::Request& req) {
+        require_metrics_access(ctx, req);
         std::ostringstream out;
         out << "# HELP tropicrm_http_responses_total HTTP responses by status class.\n"
             << "# TYPE tropicrm_http_responses_total counter\n"
@@ -107,11 +163,12 @@ void register_public_routes(http::Router& r, ApiContext& ctx) {
             << "# HELP tropicrm_org_api_calls_today API calls per org today.\n"
             << "# TYPE tropicrm_org_api_calls_today gauge\n";
         std::ostringstream users, records;
+        const int64_t today = timeutil::today_utc();
         for (const auto& org : ctx.registry.all()) {
+            engine::OrgReadLock lock(*org);  // the name can be changed concurrently
             const std::string labels =
                 "{org_id=\"" + org->id() + "\",org_name=\"" + label_value(org->name()) + "\"}";
-            out << "tropicrm_org_api_calls_today" << labels << " " << org->usage.calls.load() << "\n";
-            std::shared_lock<std::shared_mutex> lock(org->mutex());
+            out << "tropicrm_org_api_calls_today" << labels << " " << org->usage.calls_on(today) << "\n";
             users << "tropicrm_org_users" << labels << " " << org->users.size() << "\n";
             size_t n = 0;
             for (const std::string& t : org->db.table_names()) n += org->db.find_table(t)->size();

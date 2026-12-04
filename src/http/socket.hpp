@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -60,8 +61,24 @@ Socket listen_tcp(const std::string& host, int port, int backlog, std::string* e
 /// listener was closed.
 Socket accept_connection(const Socket& listener, std::string* remote_addr);
 
-/// Connects with a timeout.
-Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::string* error);
+/// Waits up to `timeout_ms` for `s` to become readable (for a listener: a
+/// connection is ready to accept). Returns > 0 when ready, 0 on timeout or
+/// interruption and < 0 on error.
+int wait_readable(const Socket& s, int timeout_ms);
+
+/// Connects with a timeout. With `public_only`, addresses that aren't
+/// publicly routable (see ip_literal_is_public) are skipped, so a hostname
+/// that resolves to an internal address can't be reached; the check applies
+/// to the exact address connected to, so re-resolving can't bypass it.
+Socket connect_tcp(const std::string& host, int port, int timeout_ms, std::string* error, bool public_only = false);
+
+/// For an IPv4 or IPv6 literal: true when it's an ordinary public address,
+/// false for loopback, private (RFC 1918, unique-local), link-local
+/// (including 169.254.169.254, where clouds serve instance credentials),
+/// carrier-grade NAT, multicast, unspecified, reserved and documentation
+/// ranges, and IPv4-mapped/NAT64/6to4 forms of those. nullopt when `host`
+/// isn't an IP literal.
+std::optional<bool> ip_literal_is_public(const std::string& host);
 
 std::string last_error_text();
 

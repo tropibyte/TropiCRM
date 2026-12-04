@@ -6,6 +6,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -22,6 +24,10 @@ struct ServerOptions {
     size_t workers = 16;
     ParserLimits limits;
     size_t max_requests_per_connection = 100;
+    /// How long to wait for a complete request, counted from when the
+    /// connection starts waiting for one (so it also bounds idle keep-alive
+    /// connections and clients that trickle bytes). Also the send timeout.
+    int read_timeout_ms = 30000;
 };
 
 /// A blocking HTTP/1.1 server: one accept thread hands each connection to
@@ -60,6 +66,10 @@ private:
     std::atomic<uint64_t> requests_{0};
     std::atomic<uint64_t> connections_{0};
     std::atomic<uint64_t> next_request_id_{1};
+    // Connections being served, so stop() can shut them down instead of
+    // waiting for idle clients to go away.
+    std::mutex connections_mu_;
+    std::set<net::Socket*> open_connections_;
 };
 
 }  // namespace tcrm::http

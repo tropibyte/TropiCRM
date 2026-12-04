@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <system_error>
 
 namespace tcrm::str {
@@ -39,15 +40,21 @@ std::string_view trim(std::string_view s) {
     return rtrim(ltrim(s));
 }
 
+// ASCII only, and never through std::tolower/toupper: those take an int
+// that must be EOF or an unsigned char's value, so passing a plain char from
+// UTF-8 text (negative where char is signed) is undefined -- and an MSVC
+// debug build stops on an assertion. Bytes outside A-Z/a-z pass through.
 std::string to_lower(std::string_view s) {
     std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(c));
+    for (char& c : out) c = ascii_lower(c);
     return out;
 }
 
 std::string to_upper(std::string_view s) {
     std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::toupper(c));
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
     return out;
 }
 
@@ -163,6 +170,13 @@ std::string format_double(double v, int max_decimals) {
         std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
         return buf;
     }
+    if (std::fabs(v) >= 1e15) {
+        // Fixed notation needs hundreds of digits for large values and was
+        // cut off at the buffer's end; the shortest round-trip form isn't.
+        char big[32];
+        const auto [end, ec] = std::to_chars(big, big + sizeof big, v);
+        return ec == std::errc() ? std::string(big, end) : std::string("0");
+    }
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.*f", max_decimals, v);
     std::string s(buf);
@@ -211,6 +225,30 @@ std::string format_bytes(uint64_t bytes) {
     }
     if (unit == 0) return std::to_string(bytes) + " B";
     return format_double(std::round(v * 10.0) / 10.0, 1) + " " + kUnits[unit];
+}
+
+namespace {
+
+// strerror_r has two signatures: XSI returns an int and fills the buffer,
+// GNU returns the message (which may not be the buffer). Overloads pick up
+// whichever the C library provides.
+[[maybe_unused]] std::string strerror_result(int rc, const char* buf, int error_number) {
+    return rc == 0 ? std::string(buf) : "error " + std::to_string(error_number);
+}
+[[maybe_unused]] std::string strerror_result(const char* message, const char*, int) {
+    return message;
+}
+
+}  // namespace
+
+std::string errno_text(int error_number) {
+    char buf[256] = {};
+#ifdef _WIN32
+    if (strerror_s(buf, sizeof buf, error_number) != 0) return "error " + std::to_string(error_number);
+    return buf;
+#else
+    return strerror_result(strerror_r(error_number, buf, sizeof buf), buf, error_number);
+#endif
 }
 
 }  // namespace tcrm::str

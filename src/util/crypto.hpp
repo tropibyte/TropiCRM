@@ -31,6 +31,17 @@ private:
 Digest sha256(std::string_view data);
 Digest hmac_sha256(std::string_view key, std::string_view message);
 
+/// SHA-1 and HMAC-SHA1 (20 raw bytes). Only for TOTP (RFC 6238), whose
+/// authenticator apps all compute HMAC-SHA1; HMAC-SHA1 is still sound as a
+/// MAC. Don't use SHA-1 for anything new.
+std::string sha1(std::string_view data);
+std::string hmac_sha1(std::string_view key, std::string_view message);
+
+/// RFC 4648 base32 (A-Z2-7), without padding: how TOTP secrets are shown.
+std::string base32_encode(std::string_view bytes);
+/// Accepts lower case, spaces and '=' padding. False on other characters.
+bool base32_decode(std::string_view text, std::string* out);
+
 /// PBKDF2-HMAC-SHA256 producing `out_len` bytes.
 std::string pbkdf2_sha256(std::string_view password, std::string_view salt, uint32_t iterations, size_t out_len);
 

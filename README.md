@@ -25,16 +25,19 @@ this repository.
 | Area | What you get |
 | --- | --- |
 | Tenancy | Self-service signup creates an isolated org with its own schema, users, data and settings. Platform operators get a separate admin API. |
-| Objects | Account, Contact, Lead, Opportunity, Opportunity Product, Product, Case, Task, Event, Campaign, Note, Attachment and User, plus custom objects (`Thing__c`). |
+| Objects | Account, Contact, Lead, Opportunity, Opportunity Product, Product, Price Book, Price Book Entry, Quote, Quote Line Item, Order, Order Product, Contract, Case, Email Message, Task, Event, Campaign, Note, Attachment and User, plus custom objects (`Thing__c`). |
 | Fields | Text, long text, email, phone, URL, number, currency, percent, checkbox, date, date/time, picklist, multi-select picklist, lookup, master-detail, auto-number, formula and roll-up summary. |
 | Records | Create, read, update, delete, upsert by external ID, undelete from the recycle bin, field history, ETags and conditional requests. |
-| Query | TQL, a SOQL-like language with parent and child relationships, aggregates, `GROUP BY`/`HAVING`, relative date literals, `INCLUDES`/`EXCLUDES` and server-side cursors. |
+| Query | TQL, a SOQL-like language with parent and child relationships, semi-joins and anti-joins (`IN`/`NOT IN (SELECT …)`), aggregates, `GROUP BY`/`HAVING`, relative date literals, `INCLUDES`/`EXCLUDES` and server-side cursors. |
 | Search | Full-text search across searchable fields with per-object filters. |
-| Security | Profiles with object CRUD and field-level security, a role hierarchy, org-wide defaults, criteria and owner sharing rules, manual shares, API keys, account lockout. |
-| Automation | Validation rules, workflow rules (field updates, tasks, webhooks, email alerts), lead and case assignment rules, duplicate checks. |
-| Processes | Lead conversion, multi-step approvals with record locking, record merge, mass ownership transfer. |
-| Analytics | Tabular and summary reports (JSON or CSV), dashboards built from reports, opportunity forecasts by role. |
-| Integration | Bulk CSV ingest jobs (insert, update, upsert, delete), signed webhooks, composite requests, Web-to-Lead and Web-to-Case, email templates with merge fields. |
+| Security | Profiles with object CRUD and field-level security, a role hierarchy, org-wide defaults, criteria and owner sharing rules, manual shares, API keys, account lockout, multi-factor authentication (TOTP, recovery codes, org-wide enforcement). |
+| Automation | Validation rules, workflow rules (field updates, tasks, webhooks, email alerts) with time-based actions, lead and case assignment rules, duplicate checks. |
+| Processes | Lead conversion, multi-step approvals with record locking, record merge, mass ownership transfer, queues that own records until a member accepts them. |
+| Quote-to-cash | Price books, quotes with subscription lines and totals, quote sync to opportunities, quote documents, orders with activation, contracts with renewal, expiry notices and auto-renewal. |
+| Analytics | Tabular and summary reports (JSON or CSV) with scheduled email subscriptions, dashboards built from reports, opportunity forecasts by role. |
+| Email | SMTP delivery with retries, Email-to-Case with threading by token and Message-ID, replies from cases, email templates with merge fields. |
+| Integration | Bulk CSV ingest jobs (insert, update, upsert, delete), signed webhooks, composite requests, Web-to-Lead and Web-to-Case. |
+| Platform | Metadata export, diff and deploy between orgs; change data capture with replay ids; log archiving with point-in-time restore of an org or individual records. |
 | Operations | Write-ahead log with CRC-checked lines, periodic snapshots, rate limiting, request metrics, setup audit trail, health checks and an admin CLI. |
 
 ## Building
@@ -137,9 +140,12 @@ Next steps:
 ## Admin CLI
 
 `tropicrm-admin` operates on a data directory while the server is stopped.
+Only one process can have a data directory open at a time (it holds
+`tropicrm.lock` there), so the CLI refuses to run while the server is using
+it.
 
 ```
-tropicrm-admin --data DIR <command> [arguments]
+tropicrm-admin [--config FILE] [--data DIR] <command> [arguments]
 
   orgs                                   list orgs
   create-org NAME USERNAME PASSWORD      create an org and its first admin
@@ -152,8 +158,45 @@ tropicrm-admin --data DIR <command> [arguments]
   rebuild-indexes ORG_ID                 drop and rebuild every secondary index
   reset-password USERNAME NEW_PASSWORD   set a user's password
   export-org ORG_ID FILE                 write the org's metadata and records as JSON
+  restore ORG_ID [--archive DIR] --to TIME --out DIR
+                                         rebuild the org as it was at TIME into a new
+                                         data directory
+  restore-records ORG_ID OBJECT [--archive DIR] --to TIME [--ids ID,...] [--delete-newer]
+                                         put records back as they were at TIME
   hash-key KEY                           print the SHA-256 for platform.admin_key_sha256
 ```
+
+Pass the server's `--config` file so the tool snapshots and archives the
+way the server does (`data.archive_dir` in particular).
+
+### Point-in-time recovery
+
+With `data.archive_dir` set, each snapshot first copies the org's log into
+`<archive_dir>/<org id>/` and then the new snapshot as a numbered base.
+Together they hold every committed change, so an org can be rebuilt as it
+was at any moment since archiving began:
+
+```
+# The whole org as of 9:30, into a new data directory to inspect or swap in
+tropicrm-admin --config tropicrm.ini restore 00D... --to 2026-12-01T09:30:00Z --out /tmp/restored
+
+# Just the accounts someone bulk-edited by mistake at 9:31
+tropicrm-admin --config tropicrm.ini restore-records 00D... Account --to 2026-12-01T09:30:00Z
+
+# Two contacts that were deleted and purged from the recycle bin
+tropicrm-admin --config tropicrm.ini restore-records 00D... Contact --to 2026-11-28T17:00:00Z --ids 003...,003...
+```
+
+A restore replays whole transactions in commit order and stops at the
+first one committed after the requested time; changes not archived yet are
+read from the org's live log. `restore-records` writes each record back as
+a new version, recalculates roll-ups on its parents and leaves records
+created since alone unless given `--delete-newer` (which moves them to the
+recycle bin). Keep archive files for your retention window: a base and
+every log numbered from it onwards are needed to restore to a time after
+that base. If you replace an org's directory with a restored copy, move
+its old archive directory aside first: the restored org continues from
+the restore point, and its archive should start there too.
 
 ## Repository layout
 

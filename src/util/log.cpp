@@ -38,13 +38,11 @@ Logger& Logger::instance() {
 }
 
 void Logger::set_level(Level level) {
-    std::lock_guard<std::mutex> lock(mu_);
-    level_ = level;
+    level_.store(level);
 }
 
 Level Logger::level() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return level_;
+    return level_.load();
 }
 
 bool Logger::set_file(const std::string& path) {

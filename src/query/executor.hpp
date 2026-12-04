@@ -9,12 +9,14 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/access.hpp"
 #include "engine/org.hpp"
 #include "json/json.hpp"
 #include "query/ast.hpp"
+#include "util/time.hpp"
 
 namespace tcrm::query {
 
@@ -32,15 +34,26 @@ struct QueryResult {
     json::Value to_json() const;
 };
 
-/// Server-side cursors for results larger than one batch.
+/// Server-side cursors for results larger than one batch. Each holds the
+/// rest of a result in memory, so they are bounded: a cursor expires after
+/// kIdleMs without being read, and a user has at most kMaxPerUser open (the
+/// least recently used goes first).
 class CursorStore {
 public:
+    static constexpr int64_t kIdleMs = 15 * 60 * 1000;
+    static constexpr size_t kMaxPerUser = 10;
+
     std::string open(const std::string& org_id, const std::string& user_id, std::deque<json::Value> rows,
-                     int64_t total, int64_t delivered);
+                     int64_t total, int64_t delivered, int64_t now_ms = timeutil::now_ms());
 
     /// Fills the next batch of `cursor` into `out`. Returns false for an
-    /// unknown cursor.
-    bool next(const std::string& cursor, int64_t batch_size, QueryResult* out);
+    /// unknown or expired cursor or one opened by a different user (the
+    /// cases are indistinguishable to the caller).
+    bool next(const std::string& cursor, const std::string& org_id, const std::string& user_id, int64_t batch_size,
+              QueryResult* out, int64_t now_ms = timeutil::now_ms());
+
+    /// Drops expired cursors; returns how many.
+    size_t prune(int64_t now_ms);
 
     size_t open_cursors() const;
 
@@ -51,12 +64,13 @@ private:
         std::deque<json::Value> rows;
         int64_t total = 0;
         int64_t delivered = 0;
-        int64_t created_at = 0;
+        int64_t last_used = 0;
     };
+
+    size_t prune_locked(int64_t now_ms);
 
     mutable std::mutex mu_;
     std::unordered_map<std::string, Cursor> cursors_;
-    uint64_t next_id_ = 1;
 };
 
 /// Runs a parsed query for one principal. The caller holds the org's lock
@@ -93,6 +107,8 @@ private:
     void sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& order, std::vector<const Record*>* rows);
 
     json::Value build_row(const meta::ObjectDef& obj, const Record& r, const Query& q);
+    const meta::ChildRelationship& child_relationship(const meta::ObjectDef& parent, const Query& sub) const;
+    void bind_subqueries(const meta::ObjectDef& obj, const Query& q);
     json::Value child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub);
     QueryResult run_aggregate(const meta::ObjectDef& obj, const Query& q, bool include_deleted);
 
@@ -103,6 +119,9 @@ private:
     engine::AccessChecker access_;
     std::map<std::string, Resolved> resolved_;  // by "Object|path|fls"
     std::vector<Record> user_rows_;
+    /// Each semi-join's subquery runs once, when bound: the ids it returned.
+    std::unordered_map<const Condition*, std::unordered_set<std::string>> semi_joins_;
+    void bind_semi_join(const meta::ObjectDef& base, const Condition& c, const Resolved& outer);
 };
 
 /// Parses and runs `tql` for `who`, taking the org's shared lock.

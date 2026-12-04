@@ -48,6 +48,9 @@ struct Condition {
     std::string op;         // =, !=, <, <=, >, >=
     bool negated = false;   // NOT IN, NOT LIKE
     std::vector<Operand> values;
+    /// IN / NOT IN (SELECT Field FROM Object WHERE ...): a semi-join (or
+    /// anti-join) against the ids the subquery returns.
+    std::shared_ptr<Query> subquery;
 };
 
 struct SelectItem {
@@ -86,8 +89,13 @@ struct Query {
     bool is_count_only() const;  // SELECT COUNT() FROM ...
 };
 
+/// How deeply parentheses, NOT and subqueries may nest. Parsing and
+/// evaluating a WHERE clause recurse once per level, so unbounded nesting
+/// would overflow the stack.
+constexpr size_t kMaxNesting = 100;
+
 /// Parses TQL, the SOQL-like query language. Throws ApiError
-/// (MALFORMED_QUERY) on syntax errors.
+/// (MALFORMED_QUERY) on syntax errors and nesting deeper than kMaxNesting.
 Query parse(const std::string& text);
 
 /// Quotes a value for safe inclusion in a TQL string literal.

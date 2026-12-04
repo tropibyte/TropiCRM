@@ -10,6 +10,7 @@
 #include "engine/records.hpp"
 #include "model/errors.hpp"
 #include "util/strutil.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::services {
 namespace {
@@ -27,6 +28,38 @@ std::vector<std::string> record_terms(const meta::ObjectDef& obj, const Record& 
         for (std::string& t : tokenize(text)) terms.push_back(std::move(t));
     }
     return terms;
+}
+
+}  // namespace
+
+namespace {
+
+/// Whether `r` still matches every search term when only the fields the
+/// caller may read are considered. The index covers every searchable field,
+/// so without this a user could find records by the value of a field hidden
+/// from them by field-level security -- confirming the value one search at
+/// a time -- the same oracle that WHERE clauses on unreadable fields refuse.
+bool matches_readable_fields(const meta::ObjectDef& obj, const Record& r, const engine::AccessChecker& access,
+                             const std::vector<std::string>& terms) {
+    std::vector<std::string> visible;
+    for (const meta::FieldDef& f : obj.fields) {
+        if ((!f.searchable && !f.name_field) || !access.field_readable(obj, f)) continue;
+        const std::string text = r.text(f.name);
+        if (text.empty()) continue;
+        for (std::string& t : tokenize(text)) visible.push_back(std::move(t));
+    }
+    for (size_t i = 0; i < terms.size(); ++i) {
+        const bool prefix = i + 1 == terms.size();  // as in SearchIndex::search
+        bool found = false;
+        for (const std::string& v : visible) {
+            if (v == terms[i] || (prefix && str::istarts_with(v, terms[i]))) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -124,8 +157,18 @@ void SearchService::saved(engine::Org& org, const meta::ObjectDef& obj, const Re
     index_for(org.id()).index(obj.name, after.id, terms);
 }
 
+void SearchService::deleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) {
+    (void)obj;
+    std::lock_guard<std::mutex> lock(mu_);
+    index_for(org.id()).remove(r.id);
+}
+
+void SearchService::undeleted(engine::Org& org, const meta::ObjectDef& obj, const Record& r) {
+    saved(org, obj, nullptr, r);
+}
+
 void SearchService::rebuild(engine::Org& org) {
-    std::shared_lock<std::shared_mutex> org_lock(org.mutex());
+    engine::OrgReadLock org_lock(org);
     std::lock_guard<std::mutex> lock(mu_);
     SearchIndex& idx = index_for(org.id());
     idx = SearchIndex();
@@ -145,7 +188,7 @@ json::Value SearchService::search(const engine::Principal& who, const Options& o
         throw errors::bad_request("MALFORMED_SEARCH", "Search term must be longer than one character");
     }
     engine::Org& org = *who.org;
-    std::shared_lock<std::shared_mutex> org_lock(org.mutex());
+    engine::OrgReadLock org_lock(org);
     engine::AccessChecker access(org, who);
 
     std::set<std::string> objects;
@@ -167,7 +210,8 @@ json::Value SearchService::search(const engine::Principal& who, const Options& o
         if (obj == nullptr || !access.object_allowed(*obj, engine::ObjectOp::Read)) continue;
         const storage::Table* t = org.db.find_table(obj->name);
         const Record* r = t ? t->get(h.id) : nullptr;
-        if (r == nullptr || !access.can_read(*obj, *r)) continue;
+        if (r == nullptr || r->is_deleted() || !access.can_read(*obj, *r)) continue;
+        if (!matches_readable_fields(*obj, *r, access, terms)) continue;
         json::Value row = json::Value::object();
         row.set("attributes", engine::record_attributes(obj->name, r->id));
         row.set("Id", r->id);

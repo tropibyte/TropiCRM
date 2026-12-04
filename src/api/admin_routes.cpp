@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tropibyte, Inc.
 
+#include <cstdint>
+#include <optional>
 #include <shared_mutex>
+#include <string>
 
 #include "api/context.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -14,35 +18,38 @@ void require_platform(ApiContext& ctx, const http::Request& req) {
     if (!ctx.auth.is_platform_admin(req)) throw ApiError(403, "INSUFFICIENT_ACCESS", "Platform administrator key required");
 }
 
-/// Support tooling is available to platform operators and to org admins
-/// who can manage users.
-bool support_access(ApiContext& ctx, http::Request& req) {
-    if (ctx.auth.is_platform_admin(req)) return true;
+std::shared_ptr<engine::Org> require_org(ApiContext& ctx, const std::string& id) {
+    auto org = ctx.registry.find(id);
+    if (org == nullptr) throw errors::not_found("No such org: " + id);
+    return org;
+}
+
+/// Support tooling is available to platform operators, and to org admins who
+/// can manage users -- for their own org only. Returns the org named by the
+/// {orgId} path parameter; throws 403 for anyone else.
+std::shared_ptr<engine::Org> support_org(ApiContext& ctx, http::Request& req) {
+    if (ctx.auth.is_platform_admin(req)) return require_org(ctx, req.path_param("orgId"));
     engine::Principal who = ctx.auth.authenticate(req);
-    const bool allowed = who.profile.manage_users;
+    const bool own_org = ctx.registry.find(req.path_param("orgId")) == who.org;
+    if (!who.profile.manage_users || !own_org) throw errors::forbidden("Support tools require Manage Users");
+    std::shared_ptr<engine::Org> org = who.org;
     req.auth = std::move(who);
-    return allowed;
+    return org;
 }
 
 json::Value org_summary(engine::Org& org) {
-    std::shared_lock<std::shared_mutex> lock(org.mutex());
+    engine::OrgReadLock lock(org);
     json::Value v = json::Value::object();
     v.set("id", org.id());
     v.set("name", org.name());
     v.set("active", org.active());
     v.set("createdDate", timeutil::format_datetime(org.created_at()));
     v.set("users", org.users.size());
-    v.set("apiCallsToday", static_cast<int64_t>(org.usage.calls.load()));
+    v.set("apiCallsToday", static_cast<int64_t>(org.usage.calls_on(timeutil::today_utc())));
     v.set("apiCallsPerDay", org.settings.api_calls_per_day);
     v.set("approximateBytes", static_cast<int64_t>(org.db.approximate_bytes()));
     v.set("logEntries", static_cast<int64_t>(org.db.log_entries()));
     return v;
-}
-
-std::shared_ptr<engine::Org> require_org(ApiContext& ctx, const std::string& id) {
-    auto org = ctx.registry.find(id);
-    if (org == nullptr) throw errors::not_found("No such org: " + id);
-    return org;
 }
 
 }  // namespace
@@ -79,21 +86,32 @@ void register_admin_routes(http::Router& r, ApiContext& ctx) {
         require_platform(ctx, req);
         auto org = require_org(ctx, req.path_param("orgId"));
         const json::Value body = body_object(req);
+        // Read every value before changing anything: a bad value for a later
+        // field used to leave the earlier ones (active, name) saved, or
+        // changed in memory only.
+        std::optional<bool> active;
+        std::optional<std::string> name;
+        std::optional<int64_t> api_calls;
+        std::optional<int64_t> storage_mb;
+        if (body.contains("active")) active = body.get_bool("active");
+        if (body.contains("name")) name = body.get_string("name");
+        if (body.contains("apiCallsPerDay")) api_calls = body.get_int("apiCallsPerDay");
+        if (body.contains("storageMb")) storage_mb = body.get_int("storageMb");
         {
-            std::unique_lock<std::shared_mutex> lock(org->mutex());
-            if (body.contains("active")) org->set_active(body.get_bool("active"));
-            if (body.contains("name")) org->set_name(body.get_string("name"));
-            if (body.contains("apiCallsPerDay")) org->settings.api_calls_per_day = body.get_int("apiCallsPerDay");
-            if (body.contains("storageMb")) org->settings.storage_mb = body.get_int("storageMb");
+            engine::AtomicScope scope(*org, ctx.records.real_hooks());
+            if (active) org->set_active(*active);
+            if (name) org->set_name(*name);
+            if (api_calls) org->settings.api_calls_per_day = *api_calls;
+            if (storage_mb) org->settings.storage_mb = *storage_mb;
             org->save_settings();
+            scope.commit();
         }
         return json_response(200, org_summary(*org));
     });
 
     r.get(base + "/orgs/{orgId}/users", [&ctx](http::Request& req) {
-        if (!support_access(ctx, req)) throw errors::forbidden("Support tools require Manage Users");
-        auto org = require_org(ctx, req.path_param("orgId"));
-        std::shared_lock<std::shared_mutex> lock(org->mutex());
+        auto org = support_org(ctx, req);
+        engine::OrgReadLock lock(*org);
         json::Value records = json::Value::array();
         for (const auth::User& u : org->users.all()) {
             json::Value v = json::Value::object();
@@ -114,20 +132,27 @@ void register_admin_routes(http::Router& r, ApiContext& ctx) {
 
     // Support: set a temporary password for a locked-out user.
     r.post(base + "/orgs/{orgId}/users/{userId}/password", [&ctx](http::Request& req) {
-        if (!support_access(ctx, req)) throw errors::forbidden("Support tools require Manage Users");
-        auto org = require_org(ctx, req.path_param("orgId"));
+        auto org = support_org(ctx, req);
         const json::Value body = body_object(req);
         const std::string password = body.get_string("temporaryPassword");
         std::string reason;
         if (!auth::password_meets_policy(password, &reason)) throw errors::invalid_field("temporaryPassword", reason);
-        std::unique_lock<std::shared_mutex> lock(org->mutex());
-        auth::User* u = org->users.find(req.path_param("userId"));
-        if (u == nullptr) throw errors::not_found("No such user");
-        auth::set_password(u, password, ctx.auth.settings().pbkdf2_iterations);
-        u->failed_logins = 0;
-        u->locked_until = 0;
-        org->save_users();
-        ctx.tokens.revoke_refresh_for_user(u->id);
+        std::string username;
+        {
+            engine::AtomicScope scope(*org, ctx.records.real_hooks());
+            auth::User* u = org->users.find(req.path_param("userId"));
+            if (u == nullptr) throw errors::not_found("No such user");
+            auth::set_password(u, password, ctx.auth.settings().pbkdf2_iterations);
+            u->failed_logins = 0;
+            u->locked_until = 0;
+            org->save_users();
+            engine::after_commit([&ctx, id = u->id] { ctx.tokens.revoke_refresh_for_user(id); });
+            username = u->username;
+            scope.commit();
+        }
+        // The lockout that actually blocks logins is the authenticator's;
+        // without this the user stayed locked out despite the new password.
+        ctx.auth.clear_lockout(username);
         json::Value v = json::Value::object();
         v.set("success", true);
         return json_response(200, v);

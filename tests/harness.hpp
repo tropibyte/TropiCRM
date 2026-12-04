@@ -29,6 +29,8 @@ inline Config test_config() {
     c.set("log.requests", "false");
     c.set("log.level", "off");
     c.set("webhooks.workers", "1");
+    // Webhook tests deliver to a receiver on 127.0.0.1.
+    c.set("webhooks.allow_private_networks", "true");
     c.set("limits.public_requests_per_minute", "100000");
     return c;
 }

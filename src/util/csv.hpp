@@ -39,4 +39,10 @@ std::string escape(std::string_view field, char delimiter = ',');
 /// Escapes and joins one row, ending it with CRLF.
 std::string format_row(const std::vector<std::string>& fields, char delimiter = ',');
 
+/// A cell for a CSV meant to be opened in a spreadsheet: text starting with
+/// = + - @ (or a tab or CR) gets a leading apostrophe so it is shown rather
+/// than run as a formula ("=HYPERLINK(...)" from a web form, say). Plain
+/// numbers such as "-5" are left alone.
+std::string spreadsheet_safe(const std::string& cell);
+
 }  // namespace tcrm::csv

@@ -11,6 +11,7 @@
 #include "util/id.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
@@ -41,7 +42,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
     r.get("/services/data/v1/tooling/approvalProcesses", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               require(who.profile.view_setup || who.profile.customize_application, "view approval processes");
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const auto& p : engine::load_approval_processes(*who.org)) records.push_back(p.to_json());
               json::Value v = json::Value::object();
@@ -54,7 +55,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
                require(who.profile.customize_application, "manage approval processes");
                engine::ApprovalProcess p = engine::ApprovalProcess::from_json(body_object(req));
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                engine::validate_approval_process(org, &p);
                p.id = new_config_id(org, "04a");
                std::vector<engine::ApprovalProcess> all = engine::load_approval_processes(org);
@@ -68,7 +69,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
               const engine::Principal& who = principal(req);
               require(who.profile.customize_application, "manage approval processes");
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               std::vector<engine::ApprovalProcess> all = engine::load_approval_processes(org);
               const size_t before = all.size();
               all.erase(std::remove_if(all.begin(), all.end(),
@@ -111,7 +112,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
     // ---- email templates -----------------------------------------------------------
     r.get("/services/data/v1/emailTemplates", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const auto& t : services::load_templates(*who.org)) {
                   if (t.is_public || t.owner_id == who.user_id || who.profile.modify_all_data) records.push_back(t.to_json());
@@ -125,7 +126,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
                const engine::Principal& who = principal(req);
                services::EmailTemplate t = services::EmailTemplate::from_json(body_object(req));
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
+               engine::OrgWriteLock lock(org);
                services::validate_template(org, &t);
                t.id = new_config_id(org, "00X");
                t.owner_id = who.user_id;
@@ -139,7 +140,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
     r.del("/services/data/v1/emailTemplates/{id}", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               std::vector<services::EmailTemplate> all = services::load_templates(org);
               auto it = std::find_if(all.begin(), all.end(),
                                      [&](const services::EmailTemplate& t) { return t.id == req.path_param("id"); });
@@ -158,7 +159,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
         services::Rendered out;
         std::string to_user;
         {
-            std::shared_lock<std::shared_mutex> lock(org.mutex());
+            engine::OrgReadLock lock(org);
             const std::vector<services::EmailTemplate> all = services::load_templates(org);
             const services::EmailTemplate& t = find_template(all, who, req.path_param("id"));
             const meta::ObjectDef* obj = nullptr;
@@ -169,8 +170,10 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
             out = services::render_template(org, who, t, *obj, *rec);
             to_user = body.get_string("toUserId", who.user_id);
             if (send && org.users.find(to_user) == nullptr) throw errors::invalid_field("toUserId", "No such user");
+            // Inside the lock: RecordHooks are called with the org locked, and
+            // the outbox reads the recipient's address from org.users.
+            if (send) ctx.records.hooks()->email(org, to_user, out.subject, out.body);
         }
-        if (send) ctx.records.hooks()->email(org, to_user, out.subject, out.body);
         json::Value v = json::Value::object();
         v.set("subject", out.subject);
         v.set("body", out.body);
@@ -178,7 +181,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
         return json_response(200, v);
     };
     r.post("/services/data/v1/emailTemplates/{id}/render",
-           authed(ctx, [render](http::Request& req) { return render(req, false); }));
+           authed(ctx, [render](http::Request& req) { return render(req, false); }, RequestTxn::Manual));  // only reads
     r.post("/services/data/v1/emailTemplates/{id}/send",
            authed(ctx, [render](http::Request& req) { return render(req, true); }));
 
@@ -225,7 +228,7 @@ void register_process_routes(http::Router& r, ApiContext& ctx) {
               const engine::Principal& who = principal(req);
               const Record parent = ctx.records.get(who, req.path_param("object"), req.path_param("id"));
               engine::Org& org = *who.org;
-              std::shared_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgReadLock lock(org);
               engine::AccessChecker access(org, who);
               struct Item {
                   int64_t when;

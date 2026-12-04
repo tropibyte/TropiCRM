@@ -21,11 +21,14 @@
 #include "query/executor.hpp"
 #include "services/audit.hpp"
 #include "services/bulk.hpp"
+#include "services/change_events.hpp"
 #include "services/files.hpp"
 #include "services/outbox.hpp"
 #include "services/search.hpp"
+#include "services/smtp.hpp"
 #include "services/webhooks.hpp"
 #include "util/config.hpp"
+#include "util/file_lock.hpp"
 #include "util/lru_cache.hpp"
 
 namespace tcrm {
@@ -58,8 +61,10 @@ public:
     engine::RecordService& records() { return *records_; }
     services::SearchService& search() { return search_; }
     services::Outbox& outbox() { return outbox_; }
+    services::SmtpRelay* smtp() { return smtp_.get(); }
     services::AuditTrail& audit() { return audit_; }
     services::BulkService& bulk() { return *bulk_; }
+    services::ChangeEventService& changes() { return *changes_; }
     const Config& config() const { return config_; }
     const http::Router& router() const { return router_; }
 
@@ -73,10 +78,13 @@ private:
     void maintenance_loop();
 
     Config config_;
+    FileLock data_lock_;  // held while this process owns data.dir
     std::unique_ptr<engine::OrgRegistry> registry_;
     services::SearchService search_;
     services::Outbox outbox_;
+    std::unique_ptr<services::SmtpRelay> smtp_;  // declared after outbox_: stopped first
     std::unique_ptr<services::WebhookService> webhooks_;
+    std::unique_ptr<services::ChangeEventService> changes_;
     services::HookFanout hooks_;
     std::unique_ptr<engine::RecordService> records_;
     std::unique_ptr<engine::ApprovalService> approvals_;
@@ -90,6 +98,7 @@ private:
     std::unique_ptr<api::Authenticator> auth_;
     LruCache<std::string, json::Value> describe_cache_{512};
     std::unique_ptr<api::RateLimiter> public_limiter_;
+    std::vector<std::string> trusted_proxies_;  // server.trusted_proxies
     http::Router router_;
     std::unique_ptr<api::ApiContext> ctx_;
     std::unique_ptr<http::Server> server_;

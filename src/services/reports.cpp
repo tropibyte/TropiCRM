@@ -162,7 +162,22 @@ json::Value run_report(const engine::Principal& who, const ReportDef& def) {
     }
     out.set("rows", std::move(rows));
     out.set("totalSize", result.total_size);
-    if (def.is_summary()) out.set("grandTotal", grand_total);
+    if (def.is_summary()) {
+        // The grand total is the aggregate over every matching record, from
+        // a query without the grouping. Adding up the group values is only
+        // right for COUNT and SUM, and only when no group was cut off by the
+        // row limit; for AVG, MIN and MAX it was meaningless.
+        std::string q = "SELECT " + (def.aggregate.empty() ? std::string("COUNT()") : def.aggregate) + " value FROM " +
+                        def.object;
+        if (!str::trim(def.filter).empty()) q += " WHERE " + def.filter;
+        const query::QueryResult total = query::execute(q, who, query::ExecOptions{}, nullptr);
+        if (total.records.is_array() && total.records.size() > 0) {
+            const json::Value& v = total.records[0].at("value");
+            out.set("grandTotal", v.is_number() ? v : json::Value(grand_total));
+        } else {
+            out.set("grandTotal", total.total_size);  // COUNT() alone reports only totalSize
+        }
+    }
     return out;
 }
 
@@ -175,7 +190,9 @@ std::string report_to_csv(const ReportDef& def, const json::Value& run) {
     if (!rows.is_array()) return out;
     for (const json::Value& row : rows.as_array()) {
         std::vector<std::string> cells;
-        for (const json::Value& cell : row.as_array()) cells.push_back(cell_text(cell));
+        // Report data comes from many users (and web forms); keep spreadsheet
+        // programs from running any of it as a formula.
+        for (const json::Value& cell : row.as_array()) cells.push_back(csv::spreadsheet_safe(cell_text(cell)));
         out += csv::format_row(cells);
     }
     return out;

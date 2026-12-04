@@ -45,6 +45,7 @@ private:
     Request request_;
     size_t content_length_ = 0;
     size_t chunk_remaining_ = 0;
+    size_t trailer_bytes_ = 0;
     int error_status_ = 400;
     std::string error_message_;
 };

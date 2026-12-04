@@ -13,9 +13,11 @@
 #include "engine/records.hpp"
 #include "meta/codec.hpp"
 #include "model/errors.hpp"
+#include "util/crypto.hpp"
 #include "util/id.hpp"
 #include "util/strutil.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::query {
 
@@ -30,14 +32,6 @@ char lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
-bool like_at(const char* s, const char* p) {
-    if (*p == '\0') return *s == '\0';
-    if (*p == '%') return like_at(s, p + 1) || (*s != '\0' && like_at(s + 1, p));
-    if (*s == '\0') return false;
-    if (*p == '\\' && p[1] != '\0') return lower(*s) == lower(p[1]) && like_at(s + 1, p + 2);
-    if (*p == '_' || lower(*s) == lower(*p)) return like_at(s + 1, p + 1);
-    return false;
-}
 
 bool is_text_like(FieldType t) {
     return meta::is_text_type(t) || t == FieldType::Id;
@@ -71,7 +65,46 @@ std::string condition_key(const Condition& c) {
 }  // namespace
 
 bool like_match(const std::string& text, const std::string& pattern) {
-    return like_at(text.c_str(), pattern.c_str());
+    // Iterative wildcard matching: remember the last '%' and, on a mismatch,
+    // let it absorb one more character. O(text x pattern) time, no
+    // recursion. (The recursive version backtracked exponentially on
+    // patterns like '%a%a%a%a%b', holding the org's lock for minutes.)
+    struct Token {
+        enum Kind { Literal, One, Many } kind;
+        char c;
+    };
+    std::vector<Token> toks;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '%') {
+            if (toks.empty() || toks.back().kind != Token::Many) toks.push_back({Token::Many, 0});
+        } else if (c == '_') {
+            toks.push_back({Token::One, 0});
+        } else if (c == '\\' && i + 1 < pattern.size()) {
+            toks.push_back({Token::Literal, lower(pattern[++i])});
+        } else {
+            toks.push_back({Token::Literal, lower(c)});
+        }
+    }
+    size_t s = 0, p = 0;
+    size_t star = std::string::npos, star_s = 0;
+    while (s < text.size()) {
+        if (p < toks.size() && toks[p].kind != Token::Many &&
+            (toks[p].kind == Token::One || toks[p].c == lower(text[s]))) {
+            ++s;
+            ++p;
+        } else if (p < toks.size() && toks[p].kind == Token::Many) {
+            star = p++;
+            star_s = s;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (p < toks.size() && toks[p].kind == Token::Many) ++p;
+    return p == toks.size();
 }
 
 // ---- QueryResult / CursorStore -------------------------------------------
@@ -86,24 +119,45 @@ json::Value QueryResult::to_json() const {
 }
 
 std::string CursorStore::open(const std::string& org_id, const std::string& user_id, std::deque<json::Value> rows,
-                              int64_t total, int64_t delivered) {
+                              int64_t total, int64_t delivered, int64_t now_ms) {
+    // Random rather than sequential so that locators can't be guessed; next()
+    // also checks that the caller is the user who ran the query.
+    const std::string id = "01g" + crypto::to_hex(crypto::random_bytes(16)) + "-" + std::to_string(delivered);
     std::lock_guard<std::mutex> lock(mu_);
-    const std::string id = "01g" + ids::encode_base62(next_id_++, 12) + "-" + std::to_string(delivered);
+    prune_locked(now_ms);
+    // Keep this user under the cap by dropping their least recently used.
+    while (true) {
+        auto oldest = cursors_.end();
+        size_t mine = 0;
+        for (auto it = cursors_.begin(); it != cursors_.end(); ++it) {
+            if (it->second.org_id != org_id || it->second.user_id != user_id) continue;
+            ++mine;
+            if (oldest == cursors_.end() || it->second.last_used < oldest->second.last_used) oldest = it;
+        }
+        if (mine < kMaxPerUser) break;
+        cursors_.erase(oldest);
+    }
     Cursor c;
     c.org_id = org_id;
     c.user_id = user_id;
     c.rows = std::move(rows);
     c.total = total;
     c.delivered = delivered;
-    c.created_at = timeutil::now_ms();
+    c.last_used = now_ms;
     cursors_.emplace(id, std::move(c));
     return id;
 }
 
-bool CursorStore::next(const std::string& cursor, int64_t batch_size, QueryResult* out) {
+bool CursorStore::next(const std::string& cursor, const std::string& org_id, const std::string& user_id,
+                       int64_t batch_size, QueryResult* out, int64_t now_ms) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = cursors_.find(cursor);
     if (it == cursors_.end()) return false;
+    if (it->second.org_id != org_id || it->second.user_id != user_id) return false;
+    if (now_ms - it->second.last_used > kIdleMs) {
+        cursors_.erase(it);
+        return false;
+    }
     Cursor c = std::move(it->second);
     cursors_.erase(it);
     QueryResult r;
@@ -121,10 +175,29 @@ bool CursorStore::next(const std::string& cursor, int64_t batch_size, QueryResul
         r.done = false;
         const std::string base = cursor.substr(0, cursor.find('-'));
         r.next_cursor = base + "-" + std::to_string(c.delivered);
+        c.last_used = now_ms;
         cursors_.emplace(r.next_cursor, std::move(c));
     }
     *out = std::move(r);
     return true;
+}
+
+size_t CursorStore::prune(int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return prune_locked(now_ms);
+}
+
+size_t CursorStore::prune_locked(int64_t now_ms) {
+    size_t dropped = 0;
+    for (auto it = cursors_.begin(); it != cursors_.end();) {
+        if (now_ms - it->second.last_used > kIdleMs) {
+            it = cursors_.erase(it);
+            ++dropped;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
 }
 
 size_t CursorStore::open_cursors() const {
@@ -193,6 +266,12 @@ FieldValue Executor::value_of(const Record& r, const Resolved& rp) const {
         const meta::ObjectDef* parent_obj = nullptr;
         std::optional<Record> parent = engine::load_record(org_, v.as_string(), &parent_obj);
         if (!parent) return FieldValue::null();
+        // A parent the caller can't read is as good as absent: otherwise
+        // "SELECT Account.AnnualRevenue FROM Opportunity" reads any account
+        // through an opportunity the caller owns (and so does WHERE/ORDER BY).
+        if (parent_obj == nullptr || parent->is_deleted() || !access_.can_read(*parent_obj, *parent)) {
+            return FieldValue::null();
+        }
         chain.push_back(std::move(*parent));
         cur = &chain.back();
         if (rp.polymorphic && link == rp.lookups.back()) {
@@ -288,10 +367,18 @@ void Executor::bind_condition(const meta::ObjectDef& base, const Condition& c, b
                 throw errors::malformed_query("HAVING compares aggregates with numbers");
             }
         }
-        if (!c.field.parts.empty()) resolve(base, c.field, false);
+        if (!c.field.parts.empty()) resolve(base, c.field, true);
         return;
     }
-    const Resolved& rp = resolve(base, c.field, false);
+    // Filtering on a field is as good as reading it (LIKE 'a%', 'ab%', ...),
+    // so WHERE and HAVING get the same field-level security as SELECT: an
+    // unreadable field is reported as "No such column", like a missing one.
+    const Resolved& rp = resolve(base, c.field, true);
+    if (c.subquery) {
+        if (having) throw errors::malformed_query("a semi-join subquery can't be used in HAVING");
+        bind_semi_join(base, c, rp);
+        return;
+    }
     if (c.kind == Condition::Kind::Like) {
         const FieldType t = rp.polymorphic ? FieldType::Text : rp.field->value_type();
         if (!is_text_like(t)) throw errors::malformed_query("LIKE can only be used with text fields");
@@ -302,6 +389,59 @@ void Executor::bind_condition(const meta::ObjectDef& base, const Condition& c, b
         throw errors::malformed_query("INCLUDES and EXCLUDES only work with multi-select picklists");
     }
     check_operand_types(rp, c);
+}
+
+namespace {
+
+bool has_semi_join(const Condition& c) {
+    if (c.subquery) return true;
+    for (const Condition& child : c.children) {
+        if (has_semi_join(child)) return true;
+    }
+    return false;
+}
+
+bool is_id_like(const meta::FieldDef* f) {
+    return f != nullptr && (f->type == FieldType::Id || meta::is_reference_type(f->type));
+}
+
+}  // namespace
+
+void Executor::bind_semi_join(const meta::ObjectDef& base, const Condition& c, const Resolved& outer) {
+    (void)base;
+    const Query& sub = *c.subquery;
+    if (!(outer.polymorphic ? outer.polymorphic_field == "Id" : is_id_like(outer.field))) {
+        throw errors::malformed_query("a semi-join compares an Id or lookup field, not " + c.field.text());
+    }
+    const meta::ObjectDef* inner_obj = org_.schema.object(sub.from);
+    if (inner_obj == nullptr) {
+        throw errors::malformed_query("sObject type '" + sub.from + "' is not supported");
+    }
+    access_.require_object(*inner_obj, engine::ObjectOp::Read);
+    if (sub.select.size() != 1 || sub.select[0].kind != SelectItem::Kind::Field) {
+        throw errors::malformed_query("a semi-join subquery selects exactly one field");
+    }
+    if (sub.is_aggregate() || sub.having || !sub.order_by.empty() || sub.limit >= 0 || sub.offset > 0 ||
+        sub.all_rows) {
+        throw errors::malformed_query("a semi-join subquery can't use GROUP BY, HAVING, ORDER BY, LIMIT or OFFSET");
+    }
+    // One level, as in SOQL: each subquery is a full scan of its object.
+    if (sub.where && has_semi_join(*sub.where)) {
+        throw errors::malformed_query("semi-join subqueries can't contain another semi-join");
+    }
+    const Resolved& inner = resolve(*inner_obj, sub.select[0].path, true);
+    if (!(inner.polymorphic ? inner.polymorphic_field == "Id" : is_id_like(inner.field))) {
+        throw errors::malformed_query("a semi-join subquery selects an Id or lookup field, not " +
+                                      sub.select[0].path.text());
+    }
+    if (sub.where) bind_condition(*inner_obj, *sub.where, false);
+    // Run it now, as the same user: rows they can't see don't count.
+    std::unordered_set<std::string> ids;
+    for (const Record* row : filter(*inner_obj, sub, false)) {
+        const FieldValue v = value_of(*row, inner);
+        if (v.kind() == ValueKind::String && !v.as_string().empty()) ids.insert(v.as_string());
+    }
+    semi_joins_[&c] = std::move(ids);
 }
 
 bool Executor::compare(const FieldValue& lhs, const std::string& op, const Operand& rhs,
@@ -369,11 +509,17 @@ bool Executor::eval(const meta::ObjectDef& base, const Condition& c, const Recor
         case Condition::Kind::Not: return !eval(base, c.children[0], r);
         default: break;
     }
-    const Resolved& rp = resolve(base, c.field, false);
+    const Resolved& rp = resolve(base, c.field, true);  // checked when bound
     const FieldValue lhs = value_of(r, rp);
     switch (c.kind) {
         case Condition::Kind::Compare: return compare(lhs, c.op, c.values[0], rp.field);
         case Condition::Kind::In: {
+            if (c.subquery) {
+                auto it = semi_joins_.find(&c);
+                const bool in = it != semi_joins_.end() && lhs.kind() == ValueKind::String &&
+                                it->second.count(lhs.as_string()) != 0;
+                return c.negated ? !in : in;
+            }
             bool found = false;
             for (const Operand& o : c.values) {
                 if (compare(lhs, "=", o, rp.field)) {
@@ -429,9 +575,21 @@ std::vector<const Record*> Executor::candidates(const meta::ObjectDef& obj, cons
     if (q.where) {
         const Condition& w = *q.where;
         auto usable = [&](const Condition& c) {
-            return c.kind == Condition::Kind::Compare && c.op == "=" && c.field.simple() && c.aggregate.empty() &&
-                   c.values[0].kind == Operand::Kind::Value && !c.values[0].value.is_null() &&
-                   table->index(obj.field(c.field.last()) ? obj.field(c.field.last())->name : "") != nullptr;
+            if (c.kind != Condition::Kind::Compare || c.op != "=" || !c.field.simple() || !c.aggregate.empty() ||
+                c.values[0].kind != Operand::Kind::Value || c.values[0].value.is_null()) {
+                return false;
+            }
+            const meta::FieldDef* f = obj.field(c.field.last());
+            if (f == nullptr || table->index(f->name) == nullptr) return false;
+            // Text equality is case-insensitive (compare() uses icompare), but
+            // index keys are exact, so an index lookup missed "ABC" for 'abc'
+            // and the answer depended on whether the field was indexed. Ids
+            // are compared exactly and can use it; so can non-text values.
+            const meta::FieldType t = f->value_type();
+            // A date compared with a date-time matches midnight, which an
+            // index of date-times can't look up either.
+            if (t == meta::FieldType::DateTime && c.values[0].value.kind() == ValueKind::Date) return false;
+            return !is_text_like(t) || meta::is_reference_type(f->type) || t == meta::FieldType::Id;
         };
         if (usable(w)) {
             eq = &w;
@@ -482,7 +640,7 @@ void Executor::sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& or
     std::vector<const Resolved*> keys;
     for (const OrderItem& o : order) {
         if (!o.aggregate.empty()) throw errors::malformed_query("ORDER BY an aggregate needs GROUP BY");
-        keys.push_back(&resolve(obj, o.path, false));
+        keys.push_back(&resolve(obj, o.path, true));  // sort order reveals values too
     }
     // Precompute sort keys so relationship lookups happen once per row.
     std::vector<std::pair<std::vector<FieldValue>, const Record*>> decorated;
@@ -510,18 +668,44 @@ void Executor::sort(const meta::ObjectDef& obj, const std::vector<OrderItem>& or
     for (size_t i = 0; i < decorated.size(); ++i) (*rows)[i] = decorated[i].second;
 }
 
-json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub) {
-    const meta::ChildRelationship* rel = nullptr;
+const meta::ChildRelationship& Executor::child_relationship(const meta::ObjectDef& parent, const Query& sub) const {
     for (const meta::ChildRelationship& c : parent.children) {
-        if (str::iequals(c.relationship_name, sub.from)) {
-            rel = &c;
-            break;
+        if (str::iequals(c.relationship_name, sub.from)) return c;
+    }
+    throw errors::bad_request("INVALID_TYPE", "Didn't understand relationship '" + sub.from + "' in FROM part of "
+                                              "query call");
+}
+
+void Executor::bind_subqueries(const meta::ObjectDef& obj, const Query& q) {
+    // A subquery's clauses get the same checks as the outer query's, before
+    // any data is read. They used to be checked only as rows were built, and
+    // not at all for WHERE: an aggregate there ("WHERE COUNT() > 1") had no
+    // field and crashed the server, and a date literal compared with a text
+    // field threw an internal error.
+    for (const SelectItem& item : q.select) {
+        if (item.kind != SelectItem::Kind::Subquery) continue;
+        const Query& sub = *item.subquery;
+        const meta::ChildRelationship& rel = child_relationship(obj, sub);
+        const meta::ObjectDef* child = org_.schema.object(rel.child_object);
+        if (child == nullptr) throw errors::internal("relationship target missing: " + rel.child_object);
+        access_.require_object(*child, engine::ObjectOp::Read);
+        if (sub.is_aggregate() || sub.having) {
+            throw errors::malformed_query("aggregates, GROUP BY and HAVING can't be used in a relationship subquery");
         }
+        if (sub.where) bind_condition(*child, *sub.where, false);
+        for (const SelectItem& s : sub.select) {
+            if (s.kind == SelectItem::Kind::Field) resolve(*child, s.path, true);
+        }
+        for (const OrderItem& o : sub.order_by) {
+            if (!o.aggregate.empty()) throw errors::malformed_query("ORDER BY an aggregate needs GROUP BY");
+            resolve(*child, o.path, true);
+        }
+        bind_subqueries(*child, sub);
     }
-    if (rel == nullptr) {
-        throw errors::bad_request("INVALID_TYPE", "Didn't understand relationship '" + sub.from + "' in FROM part of "
-                                                  "query call");
-    }
+}
+
+json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r, const Query& sub) {
+    const meta::ChildRelationship* rel = &child_relationship(parent, sub);
     const meta::ObjectDef* child = org_.schema.object(rel->child_object);
     access_.require_object(*child, engine::ObjectOp::Read);
     const storage::Table* table = org_.db.find_table(child->name);
@@ -538,13 +722,21 @@ json::Value Executor::child_rows(const meta::ObjectDef& parent, const Record& r,
     }
     for (const std::string& id : ids_found) {
         const Record* c = table->get(id);
-        if (c == nullptr || c->is_deleted()) continue;
+        // The link is checked on the record itself, not only through the
+        // index that found it.
+        if (c == nullptr || c->is_deleted() || c->text(rel->field) != r.id) continue;
         if (sub.where && !eval(*child, *sub.where, *c)) continue;
         if (!access_.can_read(*child, *c)) continue;
         rows.push_back(c);
     }
     if (rows.empty()) return json::Value();
     sort(*child, sub.order_by, &rows);
+    // OFFSET was parsed but ignored here.
+    if (sub.offset > 0) {
+        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(
+                                                     std::min(rows.size(), static_cast<size_t>(sub.offset))));
+        if (rows.empty()) return json::Value();
+    }
     if (sub.limit >= 0 && static_cast<int64_t>(rows.size()) > sub.limit) rows.resize(static_cast<size_t>(sub.limit));
     json::Value out = json::Value::object();
     out.set("totalSize", rows.size());
@@ -586,7 +778,10 @@ json::Value Executor::build_row(const meta::ObjectDef& obj, const Record& r, con
             }
             const meta::ObjectDef* parent_obj = nullptr;
             std::optional<Record> parent = engine::load_record(org_, id.as_string(), &parent_obj);
-            if (!parent) {
+            // A parent the caller can't read is shown exactly like an empty
+            // lookup, so its existence isn't revealed either (value_of()
+            // applies the same rule to WHERE and ORDER BY).
+            if (!parent || parent_obj == nullptr || parent->is_deleted() || !access_.can_read(*parent_obj, *parent)) {
                 if (!node->contains(rel_name)) node->set(rel_name, json::Value());
                 missing = true;
                 break;
@@ -880,10 +1075,13 @@ QueryResult Executor::run(const Query& q, const ExecOptions& options, CursorStor
     for (const SelectItem& s : q.select) {
         if (s.kind == SelectItem::Kind::Field) resolve(*obj, s.path, true);
     }
+    bind_subqueries(*obj, q);
 
     std::vector<const Record*> rows = filter(*obj, q, include_deleted);
     sort(*obj, q.order_by, &rows);
-    if (q.offset > 0) rows.erase(rows.begin(), rows.begin() + q.offset);
+    // Clamp: OFFSET past the end is an empty result, not an iterator past end().
+    if (q.offset > 0) rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(
+                                                                 std::min(rows.size(), static_cast<size_t>(q.offset))));
     if (q.limit >= 0 && static_cast<int64_t>(rows.size()) > q.limit) rows.resize(static_cast<size_t>(q.limit));
 
     QueryResult result;
@@ -908,7 +1106,7 @@ QueryResult Executor::run(const Query& q, const ExecOptions& options, CursorStor
 QueryResult execute(const std::string& tql, const engine::Principal& who, const ExecOptions& options,
                     CursorStore* cursors) {
     const Query q = parse(tql);
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     Executor ex(*who.org, who);
     return ex.run(q, options, cursors);
 }

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 #include <string>
 
 #include "model/errors.hpp"
@@ -75,8 +74,34 @@ FieldValue number_value(const FieldDef& f, double d) {
 }  // namespace
 
 bool is_valid_email(std::string_view s) {
-    static const std::regex kEmail(R"(^([a-zA-Z0-9_\.\-\+])+\@(([a-zA-Z0-9\-])+\.)+([a-zA-Z0-9]{2,6})+$)");
-    return std::regex_match(s.begin(), s.end(), kEmail);
+    // The same language as the regex this replaces,
+    //   ^[A-Za-z0-9_.+-]+@([A-Za-z0-9-]+\.)+[A-Za-z0-9]{2,}$
+    // checked directly: std::regex recurses per character and could
+    // exhaust the stack on long input.
+    auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+    const size_t at = s.find('@');
+    if (at == std::string_view::npos || at == 0) return false;
+    for (char c : s.substr(0, at)) {
+        if (!alnum(c) && c != '_' && c != '.' && c != '+' && c != '-') return false;
+    }
+    const std::string_view domain = s.substr(at + 1);
+    const size_t last_dot = domain.rfind('.');
+    if (last_dot == std::string_view::npos) return false;
+    const std::string_view tld = domain.substr(last_dot + 1);
+    if (tld.size() < 2) return false;
+    for (char c : tld) {
+        if (!alnum(c)) return false;
+    }
+    size_t start = 0;
+    while (start < last_dot) {  // every label before the last dot
+        const size_t dot = domain.find('.', start);
+        if (dot == start) return false;  // empty label
+        for (char c : domain.substr(start, dot - start)) {
+            if (!alnum(c) && c != '-') return false;
+        }
+        start = dot + 1;
+    }
+    return start == last_dot + 1;
 }
 
 double check_precision(const FieldDef& f, double v) {
@@ -176,13 +201,12 @@ FieldValue value_from_text(const FieldDef& f, std::string_view text) {
         case FieldType::Percent: {
             std::string t(str::trim(text));
             if (!t.empty() && t.back() == '%') t.pop_back();
-            try {
-                return number_value(f, std::stod(t));
-            } catch (const std::invalid_argument&) {
-                throw type_error(f, "a number");
-            } catch (const std::out_of_range&) {
-                throw type_error(f, "a number");
-            }
+            // The whole cell must be the number. std::stod read a prefix
+            // ("12abc" imported as 12), accepted hex ("0x10" as 16) and
+            // followed the C locale's decimal point.
+            double d = 0;
+            if (!str::parse_double(str::trim(t), &d)) throw type_error(f, "a number");
+            return number_value(f, d);
         }
         case FieldType::Checkbox: {
             const std::string t = str::to_lower(str::trim(text));

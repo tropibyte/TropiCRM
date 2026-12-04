@@ -97,7 +97,9 @@ Civil civil_from_days(int64_t z) {
 }
 
 bool is_leap_year(int year) {
-    return year % 4 == 0 && year % 100 != 0;
+    // Gregorian: every 4th year, except centuries, except every 400th year
+    // (2000 was a leap year; without this rule 2000-02-29 was rejected).
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 }
 
 int days_in_month(int year, int month) {

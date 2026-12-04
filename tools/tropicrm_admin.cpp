@@ -5,15 +5,21 @@
 // Run it while the server is stopped; it opens the same files.
 
 #include <algorithm>
+#include <filesystem>
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "app/application.hpp"
+#include "engine/record_service.hpp"
 #include "engine/records.hpp"
+#include "engine/restore.hpp"
 #include "meta/codec.hpp"
 #include "query/executor.hpp"
 #include "storage/database.hpp"
@@ -22,10 +28,16 @@
 #include "util/csv.hpp"
 #include "util/log.hpp"
 #include "util/strutil.hpp"
+#include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace {
 
-constexpr const char* kUsage = R"(usage: tropicrm-admin --data DIR <command> [arguments]
+constexpr const char* kUsage = R"(usage: tropicrm-admin [--config FILE] [--data DIR] <command> [arguments]
+
+--config reads the server's INI file (data.dir, data.archive_dir...); --data
+overrides its data directory. TROPICRM_* environment variables apply as for
+the server.
 
 Commands:
   orgs                                   list orgs
@@ -39,6 +51,14 @@ Commands:
   rebuild-indexes ORG_ID                 drop and rebuild every secondary index
   reset-password USERNAME NEW_PASSWORD   set a user's password
   export-org ORG_ID FILE                 write the org's metadata and records as JSON
+  restore ORG_ID [--archive DIR] --to TIME --out DIR
+                                         rebuild the org as it was at TIME (ISO 8601,
+                                         e.g. 2026-12-01T09:30:00Z) from the log archive
+                                         (data.archive_dir) into a new data directory
+  restore-records ORG_ID OBJECT [--archive DIR] --to TIME [--ids ID,ID...] [--delete-newer]
+                                         put records of OBJECT back as they were at TIME
+                                         (all of them, or the ids given); --delete-newer
+                                         also moves records created since to the recycle bin
   hash-key KEY                           print the SHA-256 for platform.admin_key_sha256
 )";
 
@@ -50,7 +70,7 @@ int fail(const std::string& msg) {
 tcrm::engine::Principal login_as(tcrm::Application& app, const std::string& username) {
     auto org = app.registry().find_by_username(username);
     if (!org) throw std::runtime_error("no such user: " + username);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     const tcrm::auth::User* u = org->users.find_by_username(username);
     if (u == nullptr) throw std::runtime_error("no such user: " + username);
     return tcrm::api::Authenticator::principal_for(org, *u);
@@ -58,7 +78,7 @@ tcrm::engine::Principal login_as(tcrm::Application& app, const std::string& user
 
 int cmd_orgs(tcrm::Application& app) {
     for (const auto& org : app.registry().all()) {
-        std::shared_lock<std::shared_mutex> lock(org->mutex());
+        tcrm::engine::OrgReadLock lock(*org);
         std::cout << org->id() << "  " << (org->active() ? "active  " : "disabled") << "  " << org->users.size()
                   << " users  " << org->name() << "\n";
     }
@@ -68,7 +88,7 @@ int cmd_orgs(tcrm::Application& app) {
 int cmd_users(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     for (const auto& u : org->users.all()) {
         const tcrm::security::Profile* p = org->profiles.find(u.profile_id);
         std::cout << u.id << "  " << u.username << "  " << u.full_name() << "  " << (p ? p->name : "?")
@@ -80,7 +100,7 @@ int cmd_users(tcrm::Application& app, const std::string& org_id) {
 int cmd_export(tcrm::Application& app, const std::string& org_id, const std::string& object, const std::string& file) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     const tcrm::meta::ObjectDef* obj = org->schema.object(object);
     if (obj == nullptr) return fail("no such object " + object);
     std::ostringstream out;
@@ -152,7 +172,7 @@ struct CheckReport {
 int cmd_check(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     CheckReport report;
     for (const tcrm::meta::ObjectDef* obj : org->schema.objects()) {
         if (obj->name == "User") continue;
@@ -165,6 +185,22 @@ int cmd_check(tcrm::Application& app, const std::string& org_id) {
             if (r.is_deleted()) continue;
             for (const tcrm::meta::FieldDef& f : obj->fields) {
                 const tcrm::FieldValue& v = r.get(f.name);
+                if (f.type == tcrm::meta::FieldType::RollupSummary) {
+                    // The usage text promised this check; it wasn't done.
+                    const tcrm::FieldValue want = tcrm::engine::compute_rollup(*org, *obj, f, id);
+                    // Parents saved before counts started at 0 hold null.
+                    const bool empty_zero = v.is_null() && want.is_numeric() && want.as_double() == 0;
+                    bool same = empty_zero || v == want;
+                    if (!same && v.is_numeric() && want.is_numeric()) {
+                        same = std::fabs(v.as_double() - want.as_double()) <=
+                               1e-6 * std::max(1.0, std::fabs(want.as_double()));
+                    }
+                    if (!same) {
+                        report.problem(obj->name + " " + id + ": roll-up " + f.name + " is " + v.to_text() +
+                                       ", its children add up to " + want.to_text());
+                    }
+                    continue;
+                }
                 if (f.required && !f.is_calculated() && !f.system && v.is_null()) {
                     report.problem(obj->name + " " + id + ": required field " + f.name + " is empty");
                 }
@@ -206,7 +242,7 @@ int cmd_check(tcrm::Application& app, const std::string& org_id) {
 int cmd_rebuild_indexes(tcrm::Application& app, const std::string& org_id) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::unique_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgWriteLock lock(*org);
     size_t rebuilt = 0;
     for (const tcrm::meta::ObjectDef* obj : org->schema.objects()) {
         tcrm::storage::Table& t = org->db.table(obj->name);
@@ -226,7 +262,7 @@ int cmd_reset_password(tcrm::Application& app, const std::string& username, cons
     if (!org) return fail("no such user " + username);
     std::string reason;
     if (!tcrm::auth::password_meets_policy(password, &reason)) return fail(reason);
-    std::unique_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgWriteLock lock(*org);
     tcrm::auth::User* u = org->users.find_by_username(username);
     if (u == nullptr) return fail("no such user " + username);
     tcrm::auth::set_password(u, password, app.registry().pbkdf2_iterations());
@@ -240,7 +276,7 @@ int cmd_reset_password(tcrm::Application& app, const std::string& username, cons
 int cmd_export_org(tcrm::Application& app, const std::string& org_id, const std::string& file) {
     auto org = app.registry().find(org_id);
     if (!org) return fail("no such org " + org_id);
-    std::shared_lock<std::shared_mutex> lock(org->mutex());
+    tcrm::engine::OrgReadLock lock(*org);
     tcrm::json::Value doc = tcrm::json::Value::object();
     doc.set("orgId", org->id());
     doc.set("name", org->name());
@@ -266,13 +302,110 @@ int cmd_export_org(tcrm::Application& app, const std::string& org_id, const std:
     return 0;
 }
 
+/// "--name value" options after the positional arguments.
+struct Options {
+    std::vector<std::string> positional;
+    std::map<std::string, std::string> values;
+    std::set<std::string> flags;
+};
+
+Options parse_options(const std::vector<std::string>& args, const std::set<std::string>& with_value) {
+    Options o;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i].rfind("--", 0) == 0) {
+            if (with_value.count(args[i]) != 0 && i + 1 < args.size()) {
+                o.values[args[i]] = args[i + 1];
+                ++i;
+            } else {
+                o.flags.insert(args[i]);
+            }
+        } else {
+            o.positional.push_back(args[i]);
+        }
+    }
+    return o;
+}
+
+/// Rebuilds an org's database as of the --to time from --archive.
+bool point_in_time(tcrm::Application& app, const std::string& org_id, const Options& o,
+                   tcrm::storage::Database* past, std::string* error) {
+    int64_t to_ms = 0;
+    auto to = o.values.find("--to");
+    std::string archive_root = app.config().get("data.archive_dir");
+    if (auto archive = o.values.find("--archive"); archive != o.values.end()) archive_root = archive->second;
+    if (archive_root.empty() || to == o.values.end()) {
+        *error = "--to TIME is required, and --archive DIR unless data.archive_dir is configured";
+        return false;
+    }
+    if (!tcrm::timeutil::parse_datetime(to->second, &to_ms)) {
+        *error = "can't read the time " + to->second + " (use ISO 8601, e.g. 2026-12-01T09:30:00Z)";
+        return false;
+    }
+    if (to_ms > tcrm::timeutil::now_ms()) {
+        *error = "the time is in the future";
+        return false;
+    }
+    auto org = app.registry().find(org_id);
+    const std::string live_dir = org ? app.registry().org_dir(org->id()) : std::string();
+    const std::string dir = (std::filesystem::path(archive_root) / (org ? org->id() : org_id)).string();
+    tcrm::storage::Database::RestoreInfo info;
+    if (!past->restore_point_in_time(dir, live_dir, to_ms, &info, error)) return false;
+    std::cerr << "restored from base " << info.base_seq << " (taken "
+              << tcrm::timeutil::format_datetime(info.base_time) << ") and " << info.transactions
+              << " later changes; last change applied: "
+              << (info.last_change ? tcrm::timeutil::format_datetime(info.last_change) : std::string("none")) << "\n";
+    return true;
+}
+
+int cmd_restore(tcrm::Application& app, const std::vector<std::string>& args) {
+    const Options o = parse_options(args, {"--archive", "--to", "--out"});
+    if (o.positional.size() != 1 || o.values.count("--out") == 0) {
+        return fail("restore ORG_ID --archive DIR --to TIME --out DIR");
+    }
+    const std::string out = o.values.at("--out");
+    std::error_code ec;
+    if (std::filesystem::exists(out) && !std::filesystem::is_empty(out, ec)) {
+        return fail(out + " is not empty: restore writes a new data directory");
+    }
+    tcrm::storage::Database past;
+    std::string error;
+    if (!point_in_time(app, o.positional[0], o, &past, &error)) return fail(error);
+    const std::string org_dir = (std::filesystem::path(out) / "orgs" / o.positional[0]).string();
+    if (!past.write_to(org_dir, &error)) return fail(error);
+    std::cout << "org written to " << org_dir
+              << "\nstart a server (or tropicrm-admin) on " << out << " to inspect it, or stop the server and "
+              << "swap the org's directory for it\n";
+    return 0;
+}
+
+int cmd_restore_records(tcrm::Application& app, const std::vector<std::string>& args) {
+    const Options o = parse_options(args, {"--archive", "--to", "--ids"});
+    if (o.positional.size() != 2) {
+        return fail("restore-records ORG_ID OBJECT --archive DIR --to TIME [--ids ID,...] [--delete-newer]");
+    }
+    auto org = app.registry().find(o.positional[0]);
+    if (!org) return fail("no such org " + o.positional[0]);
+    tcrm::storage::Database past;
+    std::string error;
+    if (!point_in_time(app, o.positional[0], o, &past, &error)) return fail(error);
+    std::vector<std::string> ids;
+    if (auto it = o.values.find("--ids"); it != o.values.end()) ids = tcrm::str::split_trimmed(it->second, ',');
+    const tcrm::engine::RecordRestoreResult r = tcrm::engine::restore_records(
+        app.records(), org, past, o.positional[1], ids, o.flags.count("--delete-newer") != 0);
+    std::cout << r.restored << " restored, " << r.undeleted << " brought back from the recycle bin, " << r.recreated
+              << " recreated, " << r.deleted << " deleted, " << r.unchanged << " unchanged\n";
+    for (const std::string& id : r.not_found) std::cout << "  not found then or now: " << id << "\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     std::string data_dir;
-    if (args.size() >= 2 && args[0] == "--data") {
-        data_dir = args[1];
+    std::string config_file;
+    while (args.size() >= 2 && (args[0] == "--data" || args[0] == "--config")) {
+        (args[0] == "--data" ? data_dir : config_file) = args[1];
         args.erase(args.begin(), args.begin() + 2);
     }
     if (args.empty()) {
@@ -285,14 +418,18 @@ int main(int argc, char** argv) {
         std::cout << tcrm::crypto::to_hex(tcrm::crypto::sha256(args[1])) << "\n";
         return 0;
     }
-    if (data_dir.empty()) return fail("--data DIR is required");
-
     tcrm::log::Logger::instance().set_level(tcrm::log::Level::Warn);
+    // The server's own configuration, so that this tool snapshots and
+    // archives the way the server does (a snapshot that skipped
+    // data.archive_dir would empty the log without archiving it).
     tcrm::Config config = tcrm::Config::defaults();
-    config.set("data.dir", data_dir);
+    std::string error;
+    if (!config_file.empty() && !config.load_file(config_file, &error)) return fail(error);
+    config.apply_environment();
+    if (!data_dir.empty()) config.set("data.dir", data_dir);
+    if (config.get("data.dir").empty()) return fail("--data DIR (or --config FILE setting data.dir) is required");
     config.set("log.requests", "false");
     tcrm::Application app(config);
-    std::string error;
     if (!app.init(&error)) return fail(error);
 
     try {
@@ -344,6 +481,10 @@ int main(int argc, char** argv) {
         if (cmd == "reset-password") {
             if (args.size() != 3) return fail("reset-password USERNAME NEW_PASSWORD");
             return cmd_reset_password(app, args[1], args[2]);
+        }
+        if (cmd == "restore") return cmd_restore(app, std::vector<std::string>(args.begin() + 1, args.end()));
+        if (cmd == "restore-records") {
+            return cmd_restore_records(app, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (cmd == "export-org") {
             if (args.size() != 3) return fail("export-org ORG_ID FILE");

@@ -12,15 +12,20 @@ abbreviate that prefix to `…/`.
 * [Composite requests](#composite-requests)
 * [Users and API keys](#users-and-api-keys)
 * [Setup (Tooling API)](#setup-tooling-api)
+* [Queues](#queues)
 * [Sharing](#sharing)
 * [Actions](#actions)
 * [Approvals](#approvals)
 * [Email templates](#email-templates)
 * [Reports, dashboards and forecasts](#reports-dashboards-and-forecasts)
+* [Quote-to-cash](#quote-to-cash)
 * [Bulk ingest](#bulk-ingest)
 * [Webhooks](#webhooks)
 * [Files](#files)
 * [Web-to-Lead and Web-to-Case](#web-to-lead-and-web-to-case)
+* [Email-to-Case](#email-to-case)
+* [Metadata deploys](#metadata-deploys)
+* [Change data capture](#change-data-capture)
 * [Audit, recent items and health](#audit-recent-items-and-health)
 * [Platform administration](#platform-administration)
 
@@ -75,7 +80,7 @@ Errors use HTTP status codes and a JSON array body:
 
 | Status | Typical codes |
 | --- | --- |
-| 400 | `INVALID_FIELD`, `REQUIRED_FIELD_MISSING`, `FIELD_CUSTOM_VALIDATION_EXCEPTION`, `MALFORMED_QUERY`, `INVALID_QUERY_LOCATOR`, `DUPLICATE_VALUE`, `ENTITY_IS_LOCKED`, OAuth errors (`invalid_grant`, …) |
+| 400 | `INVALID_FIELD`, `REQUIRED_FIELD_MISSING`, `FIELD_CUSTOM_VALIDATION_EXCEPTION`, `MALFORMED_QUERY`, `INVALID_QUERY_LOCATOR`, `DUPLICATE_VALUE`, `ENTITY_IS_LOCKED`, `STORAGE_LIMIT_EXCEEDED` (new records once the org's `storageMb` is used up), OAuth errors (`invalid_grant`, …) |
 | 401 | `INVALID_SESSION_ID` |
 | 403 | `INSUFFICIENT_ACCESS`, `INSUFFICIENT_ACCESS_OR_READONLY`, `API_DISABLED_FOR_ORG`, `WEB_FORMS_DISABLED` |
 | 404 | `NOT_FOUND`, `ENTITY_IS_DELETED` |
@@ -86,6 +91,23 @@ Errors use HTTP status codes and a JSON array body:
 | 429 | `REQUEST_LIMIT_EXCEEDED` — the org's daily allowance, or the per-address limit on public endpoints (with `Retry-After`) |
 | 500 | `UNKNOWN_EXCEPTION` |
 
+### Writes are atomic
+
+Every request that changes data (POST, PATCH, PUT, DELETE) either happens
+completely or not at all. When it fails -- with any error status -- nothing
+it did remains: not the record saved before its workflow rule failed, not
+the account created before a lead conversion failed at the opportunity, not
+an approval marked approved whose outcome couldn't be applied, not part of a
+setup change. Webhooks, email (workflow alerts, template sends, reset
+codes), search indexing and setup audit entries for a request happen only
+once it has succeeded. While a write request runs, other requests to the
+same org wait for it; reads never see half of it.
+
+The same holds for each web form submission, each row of a bulk job and
+each subrequest of a composite (see [Composite requests](#composite-requests)).
+Some things aren't undone: the daily API count, record ids, recently viewed
+items, and failed login attempts (which count towards a lockout).
+
 ### Usage header
 
 Every authenticated response carries
@@ -95,8 +117,11 @@ allowance.
 ### CORS
 
 Cross-origin requests are allowed from the origins listed in
-`cors.allowed_origins` (comma-separated). Preflight requests are answered
-without authentication.
+`cors.allowed_origins` (comma-separated); those origins may send the `sid`
+session cookie. An entry of `*` lets any origin call the API with a bearer
+token or API key, but never with the cookie. The list is empty by default,
+which allows no cross-origin access. Preflight requests are answered without
+authentication.
 
 ---
 
@@ -139,7 +164,8 @@ Form-encoded (`application/x-www-form-urlencoded`).
 
 | Grant | Parameters |
 | --- | --- |
-| `password` | `username`, `password` |
+| `password` | `username`, `password`, and `mfa_code` for users with multi-factor authentication (optional: see below) |
+| `mfa` | `mfa_token`, `mfa_code` |
 | `refresh_token` | `refresh_token` |
 
 Response `200`:
@@ -160,7 +186,44 @@ Response `200`:
 
 After `auth.max_failed_logins` bad passwords in a row the user is locked out
 for `auth.lockout_minutes`. Inactive users and users of suspended orgs cannot
-log in.
+log in. Changing or resetting a user's password ends their existing
+sessions: access tokens issued before the change stop working and refresh
+tokens are revoked.
+
+### Multi-factor authentication
+
+Users can protect their logins with an authenticator app (TOTP, RFC 6238:
+6 digits, 30-second steps, SHA-1, as Google Authenticator, Microsoft
+Authenticator, 1Password and the like compute them). An org can require
+it for everyone with the setting `requireMfa`.
+
+A password login of a user with MFA on answers `401`
+`{"error": "mfa_required", "mfa_token": "…"}` unless it carried a valid
+`mfa_code`. Exchange the `mfa_token` (valid five minutes, once) with
+`grant_type=mfa&mfa_token=…&mfa_code=123456` for the usual tokens. A code
+is accepted once (a replayed code fails) and one step either side of the
+current one, for clock drift. Wrong codes count towards the account
+lockout like wrong passwords. A recovery code works in place of a code,
+once.
+
+When the org requires MFA and the user hasn't set it up, the password
+login answers `401 {"error": "mfa_enrollment_required", "enrollment_token":
+"…"}`. That token (valid 15 minutes) works only for the enrollment
+endpoints below; verifying completes the login and returns the tokens.
+API keys are machine credentials and never ask for a code; step-up and
+enrollment tokens work nowhere else.
+
+| Request | Effect |
+| --- | --- |
+| `GET /services/auth/mfa` | `mfaEnabled`, `enrollmentPending`, `recoveryCodesLeft`, `requiredByOrg`. |
+| `POST /services/auth/mfa/enroll` | Starts enrollment: `{"secret", "otpauthUrl"}` (show the URL as a QR code). With a session or an enrollment token. |
+| `POST /services/auth/mfa/verify` | `{"code": "123456"}` from the app: turns MFA on and returns ten `recoveryCodes`, shown once. With an enrollment token, also the access and refresh tokens. |
+| `POST /services/auth/mfa/recoveryCodes` | `{"code"}`: ten new recovery codes; the old ones stop working. |
+| `POST /services/auth/mfa/disable` | `{"code"}`: turns MFA off (not while the org requires it). |
+| `POST …/users/{id}/mfa/reset` | Manage Users: clears a user's MFA (a lost phone) and ends their sessions. |
+
+The secret and recovery codes are never returned by the users API (only
+`mfaEnabled`); recovery codes are stored as hashes.
 
 ### `POST /services/oauth2/revoke`
 
@@ -233,7 +296,9 @@ Response `201` with a `Location` header:
 ```
 
 `OwnerId` defaults to the caller. Defaults, auto-numbers, formulas and
-roll-ups are filled in by the server.
+roll-ups are filled in by the server. A lookup or master-detail value must
+point at a record the caller can read; otherwise the save fails with
+`INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY`.
 
 Optional headers:
 
@@ -338,6 +403,8 @@ Full-text search across searchable fields. Every term must appear in a
 record for it to match; the last term also matches as a prefix, so partial
 input works for type-ahead. Results are ranked by a TF-IDF style score that
 favours exact and rare terms in short records. `limit` is 1–200 (default 25).
+Only fields the caller can read count towards a match, so search can't be
+used to test the value of a field hidden by field-level security.
 
 ```json
 {
@@ -354,7 +421,10 @@ favours exact and rare terms in short records. `limit` is 1–200 (default 25).
 ### `POST …/composite`
 
 Runs up to 25 subrequests in order. Later subrequests can refer to the
-results of earlier ones with `@{referenceId.field}`.
+results of earlier ones with `@{referenceId.field}`. Subrequests can't be
+composite requests themselves. In a body, references are replaced inside
+string values only, and the referenced text stays text: a quote in it can't
+change the shape of the JSON.
 
 ```json
 {
@@ -379,8 +449,29 @@ Response:
 }
 ```
 
-With `allOrNone`, a failed subrequest stops processing and the records
-created earlier in the request are rolled back.
+With `allOrNone: true` the subrequests form one transaction:
+
+* **All or nothing.** If any subrequest fails, processing stops and
+  everything the earlier ones did is undone: records created, updated or
+  deleted (including what workflow rules, roll-ups and field history did
+  because of them), auto-numbers, and configuration such as fields, users,
+  profiles, settings and webhooks. Every subrequest is then reported as
+  failed: the one that failed with its error, the others with
+  `PROCESSING_HALTED`.
+* **Effects only on success.** Webhooks, email (workflow alerts, template
+  sends, password-reset codes), search indexing and setup audit entries
+  happen only once the whole request has succeeded.
+* **Isolated.** Other requests to the org wait until the transaction
+  finishes, so they never see part of it. Later subrequests do see what
+  earlier ones did.
+* **Durable.** A crash before the transaction finishes loses all of it.
+* Bulk job endpoints can't be used in an `allOrNone` composite (jobs run
+  in the background after the request).
+
+Without `allOrNone`, each subrequest stands on its own: later ones still run
+after a failure. Each is atomic by itself (see [Writes are
+atomic](#writes-are-atomic)): a failed subrequest leaves nothing behind,
+and the others keep their results.
 
 ---
 
@@ -448,7 +539,7 @@ Each rule type has `GET` (list), `POST` (create) and `DELETE …/{id}`:
 | Path | Rule |
 | --- | --- |
 | `…/tooling/validationRules` | `object`, `name`, `errorConditionFormula`, `errorMessage`, `errorDisplayField`, `active` |
-| `…/tooling/workflowRules` | `object`, `name`, `criteria`, `onCreate`, `onUpdate`, `onlyWhenNewlyTrue`, `actions`, `active` |
+| `…/tooling/workflowRules` | `object`, `name`, `criteria`, `onCreate`, `onUpdate`, `onlyWhenNewlyTrue`, `actions`, `timeTriggers`, `active` |
 | `…/tooling/assignmentRules` | `object` (`Lead` or `Case`), `name`, `criteria`, `userIds`, `sortOrder`, `active` |
 | `…/tooling/approvalProcesses` | `object`, `name`, `entryCriteria`, `steps`, `approvedField`/`approvedValue`, `rejectedField`/`rejectedValue`, `active` |
 
@@ -462,6 +553,41 @@ Workflow actions:
 {"type": "EmailAlert", "recipient": "owner", "subject": "Big deal closed"}
 ```
 
+A workflow rule can also run actions later, with `timeTriggers`:
+
+```json
+{
+  "name": "Chase stalled deals",
+  "object": "Opportunity",
+  "criteria": "AND(Amount > 50000, NOT(IsClosed))",
+  "onUpdate": true,
+  "onlyWhenNewlyTrue": true,
+  "actions": [],
+  "timeTriggers": [
+    {"offsetDays": 3, "actions": [{"type": "CreateTask", "subject": "Check in"}]},
+    {"offsetDays": -7, "dateField": "CloseDate",
+     "actions": [{"type": "EmailAlert", "recipient": "owner", "subject": "Closes in a week"}]}
+  ]
+}
+```
+
+A trigger runs `offsetDays` and `offsetHours` after the rule fired, or, with
+`dateField` (a date or date/time field), relative to that field: a negative
+offset runs before it. Waiting actions are kept with the org's data, so
+they survive restarts and are part of the transaction that queued them.
+They follow changes to their date field, are dropped when the record stops
+meeting the criteria (or the date field is cleared, or the rule is deleted),
+and re-check the criteria just before running. They run as the record's
+owner, on the server's minute timer; an action that fails is logged and
+doesn't stop the others. Rules with time triggers must run on create only
+or with `onlyWhenNewlyTrue`, or every edit would queue them again (at most
+10 triggers, offsets within ten years).
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/workflowQueue` | Actions waiting to run: `ruleId`, `trigger`, `recordId`, `dueAt`. Needs View Setup. |
+| `DELETE …/tooling/workflowQueue/{id}` | Cancels one. Needs Customize Application. |
+
 Assignment rules are evaluated in `sortOrder`; the first match assigns the
 record round-robin across its `userIds`.
 
@@ -470,8 +596,8 @@ record round-robin across its `userIds`.
 | Request | Effect |
 | --- | --- |
 | `GET …/tooling/profiles` | Profiles with their object and field permissions. |
-| `POST …/tooling/profiles` | Clones a profile: `{"name": …, "cloneFrom": "Standard User"}` (by name). |
-| `PATCH …/tooling/profiles/{id}` | Changes object permissions (`read`, `create`, `edit`, `delete`, `viewAll`, `modifyAll`), field permissions (`readable`, `editable`) and system permissions. |
+| `POST …/tooling/profiles` | Clones a profile: `{"name": …, "cloneFrom": "Standard User"}` (by name). Needs *Manage Users*. |
+| `PATCH …/tooling/profiles/{id}` | Changes object permissions (`read`, `create`, `edit`, `delete`, `viewAll`, `modifyAll`), field permissions (`readable`, `editable`) and system permissions. Needs *Manage Users*: profiles grant permissions, so *Customize Application* alone isn't enough. The standard profiles can't be renamed. |
 | `GET …/tooling/roles` | The role hierarchy. |
 | `POST …/tooling/roles` | `{"name": "VP Sales", "parentRoleId": "00E…"}` |
 | `PATCH …/tooling/roles/{id}` | Renames or re-parents a role. Cycles are rejected. |
@@ -495,10 +621,40 @@ Marketing User and Integration User.
   "recycleBinDays": 15,
   "duplicateRules": true,
   "webForms": false,
+  "webFormReturnHosts": ["www.example.com", "*.example.org"],
   "businessHours": {"startMinute": 540, "endMinute": 1020, "workdays": 62,
                     "slaHours": {"High": 4, "Medium": 24, "Low": 72}}
 }
 ```
+
+`currencyRates` must be between 1e-9 and 1e9. Business hours must be a
+non-empty span within one day with at least one working day (`workdays` is a
+bit per weekday, Sunday = 1). `webFormReturnHosts` lists where web forms may
+redirect (see [Web-to-Lead](#web-to-lead-and-web-to-case)).
+
+---
+
+## Queues
+
+A queue holds records until one of its members takes them: support
+cases, inbound leads. Set `OwnerId` to a queue's id (`00G…`) like a user's.
+Members get owner access to the queue's records; users above a member in
+the role hierarchy get edit access, as for the member's own records.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/queues` | Queues, with `recordCount`. |
+| `POST …/tooling/queues` | `{"name", "objects": ["Case", "Lead"], "memberIds": ["005…"], "notifyMembers": true}`. Leads, Cases, Orders and custom objects can be queued. Manage Users or Customize Application. |
+| `PATCH …/tooling/queues/{id}` | Changes any of those (an object the queue still owns records of can't be removed). |
+| `DELETE …/tooling/queues/{id}` | Refused while it owns records (recycle bin included) or an assignment rule assigns to it. |
+| `POST …/actions/queues/{id}/accept` | `{"recordIds": ["500…"]}`: a member takes records; they become the owner. All or none: a record someone else took first fails the request with `NOT_IN_QUEUE`. |
+
+With `notifyMembers`, members are emailed when a record arrives in the
+queue (created there, assigned there, or moved there). Assignment rules
+can list queue ids among their `userIds`. Workflow email alerts to the
+owner of a queued record go to the queue's members; a task "for the owner"
+goes to the user who saved the record, since queues can't own tasks.
+Converting a queued lead gives the new records to the converting user.
 
 ---
 
@@ -552,8 +708,10 @@ share a record.
 }
 ```
 
-`accountId` and `contactId` are optional: without them the lead's company and
-name become a new account and contact. Returns the IDs of the account,
+`accountId` and `contactId` are optional. Without `accountId`, the lead is
+attached to an existing account whose name matches its company, if the
+caller can read one; otherwise the company becomes a new account. Without
+`contactId`, the lead's name becomes a new contact. Returns the IDs of the account,
 contact and opportunity. A converted lead can't be edited or converted again.
 
 ### Merge — `POST …/actions/merge`
@@ -561,7 +719,8 @@ contact and opportunity. A converted lead can't be edited or converted again.
 `{"object": "Account", "masterId": "001…", "duplicateIds": ["001…"], "fields": {"Phone": "555-0100"}}`.
 Merges one or two duplicates into the master. `fields` holds values to write
 to the master first, typically the ones chosen from the duplicates. Related
-records are re-parented to the master and the duplicates are deleted.
+records are re-parented to the master and the duplicates are deleted, so the
+caller needs edit access to the master and delete access to each duplicate.
 Returns the master ID, the merged IDs and how many related records moved.
 
 ### Transfer ownership — `POST …/actions/transferOwnership`
@@ -600,12 +759,25 @@ field update is applied.
 | `POST …/emailTemplates/{id}/send` | Renders and queues the message in the outbox. |
 
 Merge fields look like `{!FirstName}` or `{!Account.Name}`, with an optional
-fallback: `{!Title, "there"}`.
+fallback: `{!Title, "there"}`. Fields are filled in with the access of the
+user rendering the template: a field they can't read, or one reached
+through a record they can't see, renders as blank (or the fallback).
 
 ### `GET …/outbox`
 
-Messages queued for delivery (password resets, email alerts, template sends).
-Administrators only.
+Messages queued for delivery (password resets, email alerts, template sends,
+report subscriptions, case replies). Administrators only. Password-reset
+messages are listed with `"confidential": true` and their body withheld:
+the code in them would let whoever reads it take over the recipient's
+account.
+
+With an SMTP relay configured (`email.smtp_host` and `email.from_address`)
+each message is delivered by a background worker and its `status` moves
+from `queued` to `sent`, or to `failed` with `lastError` after a permanent
+refusal (5xx) or `email.max_attempts` temporary failures, retried with
+doubling delays. Without a relay, messages are `logged` only. Mail is sent
+as base64 UTF-8 text with RFC 2047 subjects; header values never carry line
+breaks from the data.
 
 ---
 
@@ -637,8 +809,30 @@ Administrators only.
 ```
 
 A report with `groupings` is a summary report; without, it's tabular.
+A summary report's `grandTotal` is its aggregate over every matching record
+(the average of all records for `AVG`, not a sum of group values).
 Reports always run as the caller, so two users can get different numbers
 from the same report.
+
+### Report subscriptions
+
+| Request | Effect |
+| --- | --- |
+| `GET …/analytics/reports/{id}/subscriptions` | Subscriptions you own or receive (all of them with Manage Users). |
+| `POST …/analytics/reports/{id}/subscriptions` | Subscribes (below). Needs Export Reports. |
+| `DELETE …/analytics/reports/{id}/subscriptions/{subId}` | Unsubscribes. The owner, or Manage Users. |
+
+```json
+{"frequency": "weekly", "weekday": 1, "hour": 7, "recipients": ["005…", "005…"]}
+```
+
+`frequency` is `daily`, `weekly` (`weekday` 0 = Sunday … 6) or `monthly`
+(`dayOfMonth` 1–28), at `hour` in the org's time zone. `recipients`
+defaults to you; adding anyone else needs Manage Users and a public report.
+Each recipient gets the report **as it runs for them**, so nobody receives
+rows they couldn't see by running it themselves; recipients without Export
+Reports get the row count and totals but not the rows. The email carries up
+to 200 rows as CSV. Deleting a report deletes its subscriptions.
 
 ### Dashboards
 
@@ -650,13 +844,82 @@ from the same report.
 | `DELETE …/analytics/dashboards/{id}` | Deletes a dashboard. |
 | `POST …/analytics/dashboards/{id}/run` | Runs every component's report and returns the results. |
 
-With `runningUserId`, every viewer sees the data as that user sees it.
+With `runningUserId`, every viewer sees the data as that user sees it. Only
+users with *View All Data* can set a running user other than themselves, and
+a dashboard runs as its running user only while its owner still has that
+permission; otherwise it runs as the viewer.
 
 ### Forecasts — `GET …/forecasts?start=2026-10-01&end=2026-12-31`
 
 Sums open and closed opportunity amounts by forecast category (`Pipeline`,
 `Best Case`, `Commit`, `Closed`) for the caller and everyone below them in
 the role hierarchy, broken down by owner.
+
+## Quote-to-cash
+
+Price books, quotes, orders and contracts are standard objects, used through
+the ordinary record, query and bulk endpoints. Their rules and the actions
+below take a deal from quote to order to contract.
+
+| Object | Purpose | Sharing |
+| --- | --- | --- |
+| `Pricebook2` | A price list. Every org has one `IsStandard` price book, created for it, which can't be deleted. | Public read |
+| `PricebookEntry` | A product's price in one price book and currency (`Pricebook2Id`, `Product2Id`, `UnitPrice`, `CurrencyIsoCode`, `IsActive`). | Follows the price book |
+| `Quote` | A priced proposal on an opportunity (`OpportunityId`, master-detail). `QuoteNumber` is automatic; `AccountId` follows the opportunity; `Pricebook2Id` defaults to the opportunity's, else the standard one. | Follows the opportunity |
+| `QuoteLineItem` | A quote line (`QuoteId`, `PricebookEntryId` or `Product2Id`, `Quantity`, `UnitPrice`, `Discount`, `SubscriptionTermMonths`, `BillingFrequency`). | Follows the quote |
+| `Order` | A Draft or Activated order for an account (`AccountId`, `EffectiveDate`, optional `QuoteId`, `ContractId`). `OrderNumber` is automatic. | Follows the account |
+| `OrderItem` | An order product (`OrderId`, `PricebookEntryId` or `Product2Id`, `Quantity`, `UnitPrice`, `ServiceDate`, `EndDate`). | Follows the order |
+| `Contract` | An agreement with an account (`AccountId`, `StartDate`, `ContractTerm` in months, `OwnerExpirationNotice`, `AutoRenew`). `ContractNumber` is automatic. | Follows the account |
+
+Standard users read price books and entries; administrators maintain them.
+Opportunities have `Pricebook2Id` and a read-only `SyncedQuoteId`, and
+opportunity products accept a `PricebookEntryId` too.
+
+**Pricing rules**
+
+- A product has one price per price book and currency (`DUPLICATE_VALUE`).
+  It needs a standard price before it can be added to another price book,
+  and a product with prices can't be deleted.
+- A line given a `PricebookEntryId` takes the entry's product and list price
+  (`ListPrice`), and its sales price too unless `UnitPrice` is sent. The entry
+  must be active, from the parent's price book and in the parent's currency
+  (`FIELD_INTEGRITY_EXCEPTION`).
+- A quote's price book can't change while it has lines.
+
+**Quote totals.** A line's `Subtotal` is `Quantity × UnitPrice`, times
+`SubscriptionTermMonths` for a subscription line (whose `UnitPrice` is per
+month); `TotalPrice` applies the line's `Discount` percentage, and
+`MonthlyRecurringRevenue` is the discounted monthly amount of subscription
+lines. The quote adds them up (`Subtotal`, `TotalPrice`,
+`MonthlyRecurringRevenue`, `LineItemCount`), with `Discount` = `Subtotal` −
+`TotalPrice` and `GrandTotal` = `TotalPrice` + `Tax` + `ShippingHandling`.
+
+**Order and contract lifecycle**
+
+- An order is created as Draft and can be activated once it has products.
+  Activation stamps `ActivatedDate`; after it, only `Description` can change,
+  and the order and its products can't be added to, changed or deleted.
+- A contract is created as Draft or In Approval Process. Activating it needs
+  `StartDate` and `ContractTerm`; `EndDate` is `StartDate` plus the term, less
+  a day. An activated contract can change only its status (to Expired or
+  Terminated), description, notice period and auto-renewal, and can't be
+  deleted. Expired and terminated contracts stay that way.
+- Every minute the server expires activated contracts past their end date.
+  One with `AutoRenew` is first renewed into a new, activated contract. When
+  a contract enters its `OwnerExpirationNotice` period (in days), its owner is
+  emailed once (`ExpirationNoticeSent`).
+- Accounts with orders or contracts can't be deleted.
+
+**Actions**
+
+| Request | Effect |
+| --- | --- |
+| `POST …/actions/quotes/{id}/sync` | Makes this the opportunity's synced quote: the opportunity's products are replaced by the quote's lines (a subscription line's price covers its whole term), its price book and `Amount` follow the quote, and any other quote of the opportunity stops syncing. Needs edit access to the opportunity. Returns `{"opportunityId", "lineItems"}`. Run it again after editing the quote. |
+| `POST …/actions/quotes/{id}/createOrder` | From an Approved or Accepted quote, creates a Draft order with one product per line at the line's net price. `{"effectiveDate": "2027-01-01"}` is optional (default today); subscription lines end after their term. Returns `{"orderId"}` (201). |
+| `POST …/actions/orders/{id}/activate` | Activates a Draft order. |
+| `POST …/actions/contracts/{id}/renew` | From an Activated or Expired contract, creates a Draft contract for the same account starting the day after it ends, with `RenewedFromContractId` set. `{"contractTerm": 24}` is optional (default: the same term). Returns `{"contractId"}` (201). |
+| `GET …/sobjects/Quote/{id}/document` | The quote as an HTML document: lines and totals, with only the fields the caller can read. |
+| `POST …/sobjects/Quote/{id}/document` | Saves that document as an attachment on the quote. Returns `{"attachmentId"}` (201). |
 
 ---
 
@@ -702,6 +965,13 @@ these headers:
 Failed deliveries are retried with exponential backoff up to
 `webhooks.max_attempts` times.
 
+Webhooks only reach public addresses. URLs naming `localhost` or a
+loopback, private, link-local or other reserved IP address are refused
+when the webhook is created, and a hostname that resolves to such an
+address fails at delivery. Set `webhooks.allow_private_networks = true` if
+your receivers live on an internal network. Custom header names must be
+valid HTTP tokens, and values can't contain line breaks.
+
 ---
 
 ## Files
@@ -727,12 +997,149 @@ The org must enable `webForms` in its settings.
 | Parameter | Meaning |
 | --- | --- |
 | `oid` | Org ID (query string or form field). |
-| `retURL` | Where to redirect the browser afterwards. Without it the response is JSON. |
+| `retURL` | Where to redirect the browser afterwards: an `http(s)` URL whose host is listed in the org setting `webFormReturnHosts` (`"example.com"`, or `"*.example.com"` for subdomains). Otherwise, or without it, the response is JSON. |
 | `email`, `name` | For cases, stored as `SuppliedEmail` and `SuppliedName`. |
-| any field name | Set on the new record. |
+| any field name | Set on the new record, if it's a field users can set on a new record. Read-only, system and calculated fields, `OwnerId` (leave owners to assignment rules) and `Id` are refused with `INVALID_FIELD_FOR_INSERT_UPDATE`. |
 
 These endpoints are rate limited per client address
 (`limits.public_requests_per_minute`).
+
+---
+
+## Email-to-Case
+
+Customer email becomes cases. Your mail gateway (a Postfix pipe, an inbound
+mail webhook from your provider, or a script polling a mailbox) posts each
+message received at the support address, raw:
+
+```
+POST /services/email2case?oid=00D…
+X-Email-Token: <gateway token>
+Content-Type: message/rfc822
+
+From: Jane Customer <jane@customer.example>
+Subject: Printer on fire
+Message-ID: <abc@customer.example>
+…
+```
+
+| Response | Meaning |
+| --- | --- |
+| `201` `{"caseId", "emailMessageId", "createdCase": true}` | A new case, with `Origin` Email, `SuppliedEmail`/`SuppliedName`, and the contact (and account) whose email matches the sender, when exactly one does. Assignment rules run. |
+| `200` `{"caseId", "emailMessageId", "createdCase": false, "reopened"}` | A reply, filed on the case it answers. The case owner is emailed; a closed case is reopened (`Status` Working) unless `reopenClosed` is off. |
+| `200` `{"duplicate": true, …}` | This `Message-ID` was filed before (gateways retry). |
+| `200` `{"ignored": true}` | An auto-reply or bounce (`Auto-Submitted`, `Precedence: bulk`…) that answers no case: dropped, so out-of-office replies can't open cases or start mail loops. |
+| `401 INVALID_EMAIL_TOKEN` | Email-to-Case is off for the org, or the token is wrong. |
+| `400 INVALID_EMAIL` | Not a message. |
+
+A message threads onto a case when it carries the case's thread token
+(`[ref:500….a1b2c3d4e5f6]`, which replies sent from the case put in the
+subject and body; the token is keyed with a per-org secret, so it can't be
+forged for another case), or when its `In-Reply-To` or `References` name an
+email already on a case. Multipart messages, base64 and quoted-printable
+bodies, RFC 2047 headers and Latin-1 text are decoded; HTML-only mail is
+converted to text; attachments are skipped. Each message is stored as an
+`EmailMessage` record (`ParentId` the case; `Incoming`, `FromAddress`,
+`ToAddress`, `CcAddress`, `Subject`, `TextBody`, `MessageIdentifier`,
+`InReplyTo`, `References`), visible to whoever can see the case and deleted
+with it.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/emailToCase` | Settings: `enabled`, `reopenClosed`, `defaultPriority`, `defaultOwnerId`, `tokenSet`, and the `endpoint` to give the gateway. |
+| `PATCH …/tooling/emailToCase` | Changes those settings. Needs Customize Application. |
+| `POST …/tooling/emailToCase/token` | Issues a new gateway token (shown once; only its hash is kept) and revokes the old one. |
+| `POST …/sobjects/Case/{id}/emails` | Replies from the case: `{"body": …, "subject"?: …, "to"?: …}`. Needs edit access to the case. `to` defaults to the contact's email, then `SuppliedEmail`; the subject to "Re: " and the last subject received. Records an outgoing `EmailMessage` and queues the mail threaded onto the last message received (`In-Reply-To`, `References`). |
+
+Set `email.reply_to` to the support address so customers' replies come back
+through the gateway.
+
+---
+
+## Metadata deploys
+
+Move configuration between orgs (a sandbox to production) or keep it in
+version control. A package holds custom objects and fields, validation,
+workflow and assignment rules, sharing defaults and profiles, with no org
+ids: rules are matched by object and name, users by username, profiles by
+name.
+
+| Request | Effect |
+| --- | --- |
+| `GET …/tooling/metadata` | The org's package. Needs View Setup. |
+| `POST …/tooling/metadata/diff` | `{"package": …, "allowDestructive"?: false}`: what a deploy would change, without changing anything. |
+| `POST …/tooling/metadata/deploy` | `{"package": …, "checkOnly"?: false, "allowDestructive"?: false}`: applies it. Needs Customize Application, and Manage Users when it includes profiles. |
+
+```json
+{
+  "version": 1,
+  "objects": [
+    {"name": "Invoice__c", "custom": true, "label": "Invoice", "sharingModel": "PublicRead",
+     "fields": [{"name": "Total__c", "label": "Total", "type": "currency"}]},
+    {"name": "Account", "custom": false, "fields": [{"name": "Tier__c", "type": "picklist", "picklistValues": […]}]}
+  ],
+  "validationRules": [{"object": "Invoice__c", "name": "No negatives", "errorConditionFormula": "Total__c < 0", "errorMessage": "…"}],
+  "workflowRules": [{"object": "Account", "name": "…", "actions": [{"type": "EmailAlert", "recipient": "user:ops@example.com"}]}],
+  "assignmentRules": [{"object": "Case", "name": "…", "criteria": "true", "userNames": ["agent@example.com"]}],
+  "sharingDefaults": {"Invoice__c": "PublicRead"},
+  "profiles": [{"name": "Support Agent", "objectPermissions": {"Case": {"read": true, "edit": true}}}]
+}
+```
+
+Both answer `{"changes": [{"type", "name", "action", "detail"}], "summary":
+{"create", "update", "delete"}}`. Only the sections present are compared:
+leave one out to leave it alone. Missing objects, fields, rules and
+profiles are created; differing ones updated. A field's label, help text,
+description, picklist values, length, required, unique, external ID,
+history tracking and default can change; its type, reference, formula or
+roll-up definition can't (that fails with `CANNOT_MODIFY`: delete the field
+and deploy it again). With `allowDestructive`, custom fields of the listed
+objects and rules of the listed kinds that the package doesn't have are
+deleted; objects and profiles never are.
+
+A deploy is all or nothing: if any component fails, the response names it
+(`"validationRule Invoice__c.No negatives: …"`) and nothing is changed.
+`checkOnly` applies everything, so each component is checked against the
+ones before it, then rolls it all back.
+
+---
+
+## Change data capture
+
+Choose objects with `PUT …/tooling/changeDataCapture`
+`{"entities": ["Account", "Contact"]}` (`GET` shows them). From then on,
+every committed create, update, delete and undelete of their records is an
+event:
+
+```json
+{
+  "replayId": 1042,
+  "entityName": "Account",
+  "changeType": "UPDATE",
+  "recordId": "001…",
+  "changedFields": ["Name", "Industry", "LastModifiedDate", "SystemModstamp"],
+  "fields": {"Name": "Acme 2", "Industry": null, "LastModifiedDate": "…", "SystemModstamp": "…"},
+  "commitTimestamp": "2026-12-04T15:02:11.000Z",
+  "commitUser": "005…"
+}
+```
+
+`fields` holds the new values of the changed fields (`null` for a cleared
+one): all of them for `CREATE` and `UNDELETE`, none for `DELETE`. A
+rolled-back change is never an event.
+
+### `GET …/cdc/events?replayId=<id>&limit=200&entities=Account&wait=20`
+
+Events after `replayId`, oldest first, at most `limit` (1–2000), with
+`earliestReplayId` and `latestReplayId`. `replayId=-1` (the default) starts
+from now on; `-2` from the oldest event kept. `wait` (0–25 seconds) holds
+the request until an event arrives: a long poll. Store the last replay id
+you processed and pass it next time: replay ids only grow, and survive
+restarts. Events are kept for `cdc.retention_hours` (72) up to
+`cdc.max_events` (10,000) per org; asking from further back answers `410
+REPLAY_ID_UNAVAILABLE`, and the reader should resynchronize (a query) and
+continue from `-1`. Reading needs View All Data, since events carry field
+values regardless of sharing.
 
 ---
 
@@ -744,7 +1151,7 @@ These endpoints are rate limited per client address
 | `GET …/recent` | Records the caller viewed recently. |
 | `GET …/tooling/healthCheck` | Security settings scored against recommended values. |
 | `GET /healthz` | Liveness probe; no authentication. |
-| `GET /metrics` | Request counters and latencies in Prometheus text format. |
+| `GET /metrics` | Request counters, latencies and per-org usage in Prometheus text format. Needs `Authorization: Bearer <token>` matching `metrics.token_sha256`, or `X-Platform-Admin-Key`. |
 
 ---
 

@@ -3,6 +3,7 @@
 
 #include "util/config.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -93,8 +94,12 @@ Config Config::defaults() {
     c.set("server.max_body_bytes", "10485760");
     c.set("server.max_header_bytes", "65536");
     c.set("server.keepalive_requests", "100");
+    c.set("server.read_timeout_ms", "30000");
+    c.set("server.trusted_proxies", "");
+    c.set("server.secure_cookies", "false");
     c.set("data.dir", "./data");
     c.set("data.snapshot_every", "5000");
+    c.set("data.sync_writes", "true");
     c.set("auth.token_ttl_seconds", "7200");
     c.set("auth.refresh_ttl_days", "30");
     c.set("auth.pbkdf2_iterations", "100000");
@@ -108,11 +113,28 @@ Config Config::defaults() {
     c.set("webhooks.workers", "2");
     c.set("webhooks.timeout_ms", "5000");
     c.set("webhooks.max_attempts", "10");
+    c.set("webhooks.allow_private_networks", "false");
+    c.set("data.archive_dir", "");
+    c.set("cdc.max_events", "10000");
+    c.set("cdc.retention_hours", "72");
+    c.set("email.smtp_host", "");
+    c.set("email.smtp_port", "25");
+    c.set("email.smtp_username", "");
+    c.set("email.smtp_password", "");
+    c.set("email.smtp_allow_plaintext_auth", "false");
+    c.set("email.from_address", "");
+    c.set("email.from_name", "TropiCRM");
+    c.set("email.reply_to", "");
+    c.set("email.helo", "tropicrm.localdomain");
+    c.set("email.timeout_ms", "10000");
+    c.set("email.max_attempts", "5");
+    c.set("email.retry_base_ms", "30000");
     c.set("cors.allowed_origins", "");
     c.set("log.level", "info");
     c.set("log.file", "");
     c.set("log.requests", "true");
     c.set("platform.admin_key_sha256", "");
+    c.set("metrics.token_sha256", "");
     c.set("platform.dev_mode", "false");
     c.set("platform.signup_enabled", "true");
     return c;

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "http/message.hpp"
 
@@ -41,8 +42,12 @@ private:
     std::unordered_map<std::string, Bucket> buckets_;
 };
 
-/// The client's address for logging and rate limiting. Honors
-/// X-Forwarded-For so deployments behind a load balancer see real clients.
-std::string client_ip(const http::Request& req);
+/// The client's address for logging and rate limiting: the address of the
+/// connection's peer. X-Forwarded-For is honored only when that peer is one
+/// of `trusted_proxies` (exact IP addresses, e.g. the load balancer); then
+/// the nearest address in the header that isn't a trusted proxy is used.
+/// From anyone else the header is ignored -- clients can put anything in it,
+/// and trusting it would let them pick their own rate-limit bucket.
+std::string client_ip(const http::Request& req, const std::vector<std::string>& trusted_proxies = {});
 
 }  // namespace tcrm::api

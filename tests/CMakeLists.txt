@@ -11,6 +11,16 @@ add_executable(tropicrm_tests
     test_process.cpp
     test_analytics.cpp
     test_more.cpp
+    test_robustness.cpp
+    test_stress.cpp
+    test_hardening.cpp
+    test_transactions.cpp
+    test_atomic_requests.cpp
+    test_regressions.cpp
+    test_commerce.cpp
+    test_automation_email.cpp
+    test_platform.cpp
+    test_security.cpp
 )
 target_link_libraries(tropicrm_tests PRIVATE tropicrm_core tropicrm_build_flags)
 
@@ -28,6 +38,12 @@ set(TROPICRM_TEST_SUITES
     approvals templates merge transfer activities audit web_forms metrics
     rate_limit forecasts dashboards setup
     bulk_ops picklists query_dates notes
+    logging stress transactions atomic_requests
+    rollup_consistency data_integrity crash_guards privileges injection
+    commerce
+    time_workflows report_subscriptions smtp email_to_case
+    pitr metadata cdc
+    mfa queues semi_joins
 )
 foreach(suite IN LISTS TROPICRM_TEST_SUITES)
     add_test(NAME ${suite} COMMAND tropicrm_tests --suite ${suite})

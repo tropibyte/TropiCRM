@@ -8,12 +8,13 @@
 #include "engine/forecast.hpp"
 #include "services/dashboards.hpp"
 #include "util/time.hpp"
+#include "engine/transaction.hpp"
 
 namespace tcrm::api {
 namespace {
 
 services::Dashboard find_dashboard(const engine::Principal& who, const std::string& id) {
-    std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+    engine::OrgReadLock lock(*who.org);
     for (const services::Dashboard& d : services::load_dashboards(*who.org)) {
         if (d.id == id) return d;
     }
@@ -34,7 +35,7 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx) {
               }
               if (end <= start || end - start > 731) throw errors::invalid_field("end", "The range must be 1 day to 2 years");
               {
-                  std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+                  engine::OrgReadLock lock(*who.org);
                   const meta::ObjectDef* opp = who.org->schema.object("Opportunity");
                   engine::AccessChecker(*who.org, who).require_object(*opp, engine::ObjectOp::Read);
               }
@@ -48,7 +49,7 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx) {
 
     r.get(base, authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
-              std::shared_lock<std::shared_mutex> lock(who.org->mutex());
+              engine::OrgReadLock lock(*who.org);
               json::Value records = json::Value::array();
               for (const services::Dashboard& d : services::load_dashboards(*who.org)) records.push_back(d.to_json());
               json::Value v = json::Value::object();
@@ -60,8 +61,8 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx) {
                const engine::Principal& who = principal(req);
                services::Dashboard d = services::Dashboard::from_json(body_object(req));
                engine::Org& org = *who.org;
-               std::unique_lock<std::shared_mutex> lock(org.mutex());
-               services::validate_dashboard(org, &d);
+               engine::OrgWriteLock lock(org);
+               services::validate_dashboard(org, who, &d);
                d.id = new_config_id(org, "01Z");
                d.owner_id = who.user_id;
                d.created_at = timeutil::now_ms();
@@ -78,7 +79,7 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx) {
     r.del(base + "/{id}", authed(ctx, [](http::Request& req) {
               const engine::Principal& who = principal(req);
               engine::Org& org = *who.org;
-              std::unique_lock<std::shared_mutex> lock(org.mutex());
+              engine::OrgWriteLock lock(org);
               std::vector<services::Dashboard> all = services::load_dashboards(org);
               auto it = std::find_if(all.begin(), all.end(),
                                      [&](const services::Dashboard& d) { return d.id == req.path_param("id"); });
@@ -93,7 +94,7 @@ void register_analytics_routes(http::Router& r, ApiContext& ctx) {
                const engine::Principal& who = principal(req);
                const services::Dashboard d = find_dashboard(who, req.path_param("id"));
                return json_response(200, services::run_dashboard(who, d));
-           }));
+           }, RequestTxn::Manual));  // only reads
 }
 
 }  // namespace tcrm::api
